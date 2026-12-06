@@ -1,0 +1,91 @@
+plugins {
+    id 'java'
+}
+
+version = rootProject.version
+
+// Preserve earlier release output directories even when cleaning this version.
+layout.buildDirectory.set(layout.projectDirectory.dir('build-0.7.0'))
+
+java {
+    toolchain {
+        languageVersion = JavaLanguageVersion.of(17)
+    }
+}
+
+repositories {
+    mavenCentral()
+}
+
+def takxHome = providers.gradleProperty('takxHome').orElse('/opt/TAKX')
+def hostJars = [
+    'load/platform-5.8.0.jar',
+    'modules/gov/tak/kernel/main/takkernel-engine-9.11.5.jar',
+    'modules/gov/tak/kernel/main/takkernel-shared-9.11.5.jar',
+    'modules/jakarta/inject/jakarta/inject-api/main/jakarta.inject-api-2.0.1.jar',
+    'modules/jakarta/enterprise/jakarta/enterprise/cdi-api/main/jakarta.enterprise.cdi-api-4.0.1.jar'
+].collect { file("${takxHome.get()}/${it}") }
+
+dependencies {
+    implementation project(':')
+    compileOnly files(hostJars)
+    testImplementation files(hostJars)
+    testRuntimeOnly files(
+        "${takxHome.get()}/modules/gov/tak/kernel/main/android-port-7.0.1.jar",
+        "${takxHome.get()}/modules/gov/tak/kernel/main/takkernel-port-9.11.5.jar",
+        "${takxHome.get()}/load/bootstrap-5.8.0.jar",
+        "${takxHome.get()}/modules/org/slf4j/slf4j-api/main/slf4j-api-2.0.17.jar",
+        "${takxHome.get()}/modules/com/drewnoakes/metadata-extractor/main/metadata-extractor-2.19.0.jar",
+        "${takxHome.get()}/modules/com/fasterxml/uuid/java-uuid-generator/main/java-uuid-generator-4.0.1.jar",
+        "${takxHome.get()}/lib/worldwind-2.2.1-TAKX-4.jar"
+    )
+    testImplementation 'junit:junit:4.13.2'
+}
+
+tasks.named('compileJava') {
+    doFirst {
+        def missing = hostJars.findAll { !it.isFile() }
+        if (missing) {
+            throw new GradleException("Missing TAK-X 5.8.0 libraries: $missing")
+        }
+    }
+}
+
+tasks.withType(JavaCompile).configureEach {
+    options.release = 17
+    options.encoding = 'UTF-8'
+}
+
+tasks.named('jar', Jar) {
+    archiveBaseName = 'plugin.aprsclient'
+    preserveFileTimestamps = false
+    reproducibleFileOrder = true
+    from(project(':').sourceSets.main.output)
+    manifest {
+        attributes(
+            'Implementation-Version': project.version.toString(),
+            'Platform-Version': '5.8.0',
+            'TAKX-Flavor': 'CIV'
+        )
+    }
+}
+
+tasks.register('aprsIconSet', Zip) {
+    archiveFileName = 'iconset_aprs.zip'
+    destinationDirectory = layout.buildDirectory.dir('distributions')
+    preserveFileTimestamps = false
+    reproducibleFileOrder = true
+    from 'src/main/iconset'
+    from('src/main/resources/aprs/table0') {
+        into 'Primary'
+        rename { "table0_${it}" }
+    }
+    from('src/main/resources/aprs/table1') {
+        into 'Alternate'
+        rename { "table1_${it}" }
+    }
+}
+
+tasks.named('assemble') {
+    dependsOn 'aprsIconSet'
+}

@@ -1,0 +1,21 @@
+plugins {
+    id 'java-library'
+}
+
+version = '0.7.0'
+
+layout.buildDirectory.set(layout.projectDirectory.dir('build-0.7.0'))
+
+java {
+    toolchain {
+        languageVersion = JavaLanguageVersion.of(17)
+    }
+}
+
+repositories {
+    mavenCentral()
+}
+
+dependencies {
+    testImplementation 'junit:junit:4.13.2'
+}
