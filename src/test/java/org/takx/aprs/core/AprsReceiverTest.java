@@ -55,7 +55,7 @@ public class AprsReceiverTest {
         assertEquals("N0CALL-9", malformed.source().toString());
         assertEquals("!oops", malformed.information());
 
-        PacketEvent unsupported = packet("APRS", ":BLN1     :Hi");
+        PacketEvent unsupported = packet("APRS", ":BLNAWX   :Hi");
         assertEquals(PacketEvent.Type.MESSAGE, unsupported.type());
         assertEquals(PacketDecodeException.Reason.UNSUPPORTED, unsupported.error().reason());
         assertNull(unsupported.report());

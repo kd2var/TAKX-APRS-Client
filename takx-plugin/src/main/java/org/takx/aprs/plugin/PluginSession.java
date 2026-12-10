@@ -17,6 +17,8 @@ import org.takx.aprs.transport.RfTransport;
 import org.takx.aprs.agwpe.AgwpeFrame;
 import org.takx.aprs.receive.AprsReceiver;
 import org.takx.aprs.receive.PacketEvent;
+import org.takx.aprs.core.AprsBroadcast;
+import org.takx.aprs.core.AprsBroadcast.Bulletin;
 import org.takx.aprs.core.Ax25Decoder.Address;
 import org.takx.aprs.core.PositionBeacon;
 import org.takx.aprs.is.AprsIsClient;
@@ -32,6 +34,11 @@ final class PluginSession implements AutoCloseable {
     private static final System.Logger LOG = System.getLogger(PluginSession.class.getName());
     private final Clock clock;
     private final Path internetFile;
+    private final Path directory;
+    final AprsNotifications notifications;
+    private final java.util.concurrent.atomic.AtomicBoolean readingPersonal = new java.util.concurrent.atomic.AtomicBoolean();
+    private final java.util.concurrent.atomic.AtomicBoolean readingGroups = new java.util.concurrent.atomic.AtomicBoolean();
+    private final java.util.concurrent.atomic.AtomicBoolean readingBulletins = new java.util.concurrent.atomic.AtomicBoolean();
     private AprsIsSettings internetSettings = AprsIsSettings.defaults();
     private volatile AprsIsClient internet;
     private boolean internetRequested;
@@ -52,6 +59,16 @@ final class PluginSession implements AutoCloseable {
     private final EntityStore entities;
     private final PublishedObjects publishedObjects;
     private final MessageService messages;
+    private final BroadcastStore broadcasts;
+    private final BulletinSchedule bulletinSchedule = new BulletinSchedule();
+    private final java.util.concurrent.Semaphore broadcastReceives = new java.util.concurrent.Semaphore(256);
+    private final ScheduledExecutorService broadcastWorker = Executors.newSingleThreadScheduledExecutor(task -> {
+        var thread = new Thread(task, "aprs-broadcasts");
+        thread.setDaemon(true);
+        return thread;
+    });
+    private volatile String broadcastWarning = "";
+    private volatile boolean broadcastRestored;
     private final Path objectSettingsFile;
     private ObjectSettings objectSettings = ObjectSettings.defaults();
     private final ObjectSchedule objectSchedule = new ObjectSchedule();
@@ -93,7 +110,13 @@ final class PluginSession implements AutoCloseable {
     });
 
     PluginSession(Path directory, Clock clock) {
+        this(directory, clock, new AprsNotifications(directory.resolve("notifications.properties")));
+    }
+
+    PluginSession(Path directory, Clock clock, AprsNotifications notifications) {
         this.clock = clock;
+        this.directory = directory;
+        this.notifications = notifications;
         internetFile = directory.resolve("aprs-is.properties");
         settingsFile = directory.resolve("connection.properties");
         rfSettingsFile = directory.resolve("rf-transport.properties");
@@ -106,7 +129,10 @@ final class PluginSession implements AutoCloseable {
         store = new StationStore(stationFile);
         publishedObjects = new PublishedObjects(directory.resolve("published-objects.properties"));
         entities = new EntityStore(directory.resolve("entities.bin"), clock, this::localObject);
-        messages = new MessageService(directory.resolve("messages.bin"), clock);
+        broadcasts = new BroadcastStore(directory.resolve("broadcasts.properties"), clock, notifications::accepted);
+        messages = new MessageService(directory.resolve("messages.bin"), clock, entry -> notifications.accepted(
+                new AprsNotifications.Alert(AprsNotifications.Category.PERSONAL,
+                        entry.sender().toString(), entry.recipient().toString(), entry.text(), entry.time(), entry.number())));
         stations = new StationRepository(clock, StationRepository.Config.defaults());
         settings = ConnectionSettings.defaults();
     }
@@ -148,6 +174,11 @@ final class PluginSession implements AutoCloseable {
             warn("APRS objects and items could not be restored", failure);
         }
         try {
+            notifications.restore();
+        } catch (IOException failure) {
+            warn("APRS notification settings could not be restored", failure);
+        }
+        try {
             messages.restore();
         } catch (IOException failure) {
             warn("APRS messages could not be restored", failure);
@@ -178,10 +209,27 @@ final class PluginSession implements AutoCloseable {
         } catch (IOException failure) {
             warn("APRS-IS settings could not be restored", failure);
         }
+        broadcastWorker.execute(() -> {
+            try {
+                broadcasts.restore();
+            } catch (IOException failure) {
+                broadcastFailure(failure);
+            } finally {
+                broadcastRestored = true;
+            }
+        });
         internetRequested = internetSettings.enabled() && internetSettings.automatic();
         running = true;
         restartConnection();
         persistence.scheduleWithFixedDelay(this::persist, 10, 10, TimeUnit.SECONDS);
+        broadcastWorker.scheduleWithFixedDelay(this::bulletinTick, 0, 1, TimeUnit.SECONDS);
+        broadcastWorker.scheduleWithFixedDelay(() -> {
+            try {
+                broadcasts.expire();
+            } catch (IOException failure) {
+                broadcastFailure(failure);
+            }
+        }, 1, 1, TimeUnit.MINUTES);
         messageWorker.scheduleWithFixedDelay(this::messageTick, 0, 1, TimeUnit.SECONDS);
         persistence.scheduleWithFixedDelay(this::objectTick, 0, 1, TimeUnit.SECONDS);
     }
@@ -359,6 +407,7 @@ final class PluginSession implements AutoCloseable {
         next.save(beaconSettingsFile);
         if (!beaconSettings.callsign().equals(next.callsign()) || beaconSettings.ssid() != next.ssid()) {
             objectSchedule.reset();
+            if (running) broadcastWorker.execute(bulletinSchedule::stopAll);
             closeInternet();
         }
         beaconSettings = next;
@@ -367,6 +416,49 @@ final class PluginSession implements AutoCloseable {
     }
 
     MessageService messages() { return messages; }
+
+    Path uiFile(String name) { return directory.resolve(name + ".properties"); }
+
+    int unreadMessages() {
+        return (int) (messages.history().stream().filter(MessageService.Entry::unread).count()
+                + broadcasts().history().stream().filter(BroadcastStore.GroupMessage::unread).count());
+    }
+
+    int unreadBulletins() {
+        return (int) broadcasts().received().stream().filter(BroadcastStore.Received::unread).count();
+    }
+
+    void readPersonal(java.util.List<MessageService.Entry> viewed) {
+        markRead(readingPersonal, messageWorker, () -> messages.markRead(viewed), !viewed.isEmpty());
+    }
+
+    void readGroups(java.util.List<BroadcastStore.GroupMessage> viewed) {
+        markRead(readingGroups, broadcastWorker, () -> broadcasts.markGroupsRead(viewed), !viewed.isEmpty());
+    }
+
+    void readBulletins(java.util.List<BroadcastStore.Received> viewed) {
+        markRead(readingBulletins, broadcastWorker, () -> broadcasts.markBulletinsRead(viewed), !viewed.isEmpty());
+    }
+
+    private interface ReadAction { void run() throws IOException; }
+
+    private void markRead(java.util.concurrent.atomic.AtomicBoolean pending, ScheduledExecutorService worker,
+                          ReadAction action, boolean hasUnread) {
+        if (!hasUnread || !pending.compareAndSet(false, true)) return;
+        try {
+            worker.execute(() -> {
+                try {
+                    action.run();
+                } catch (IOException failure) {
+                    warn("Could not save APRS unread state", failure);
+                } finally {
+                    pending.set(false);
+                }
+            });
+        } catch (java.util.concurrent.RejectedExecutionException stopped) {
+            pending.set(false);
+        }
+    }
 
     synchronized void queueMessage(Address recipient, String body) throws IOException {
         if (!running) {
@@ -413,6 +505,189 @@ final class PluginSession implements AutoCloseable {
                 }
             }
         }
+    }
+
+    BroadcastStore.Snapshot broadcasts() { return broadcasts.snapshot(); }
+    java.util.Set<String> activeBulletins() { return bulletinSchedule.active(); }
+    String broadcastWarning() { return broadcastWarning; }
+    boolean broadcastRestored() { return broadcastRestored; }
+
+    @FunctionalInterface
+    interface BroadcastAction { String run() throws IOException; }
+
+    synchronized CompletableFuture<String> broadcastAction(BroadcastAction action) {
+        if (!running) return CompletableFuture.failedFuture(new IOException("APRS Client is stopped"));
+        return CompletableFuture.supplyAsync(() -> {
+            try {
+                synchronized (this) {
+                    if (!running) throw new IOException("APRS Client is stopped");
+                }
+                return action.run();
+            } catch (IOException failure) {
+                throw new java.io.UncheckedIOException(failure);
+            }
+        }, broadcastWorker);
+    }
+
+    CompletableFuture<String> bulletinSettings(int days, String names) {
+        return broadcastAction(() -> {
+            broadcasts.configureBulletins(days, names);
+            return "Bulletin settings saved";
+        });
+    }
+
+    CompletableFuture<String> deleteBulletins(java.util.Set<BroadcastStore.Key> keys) {
+        return broadcastAction(() -> {
+            broadcasts.delete(keys);
+            return "Received bulletins deleted";
+        });
+    }
+
+    CompletableFuture<String> groupSettings(String previous, String name, boolean enabled) {
+        return broadcastAction(() -> {
+            broadcasts.configureGroup(previous, name, enabled);
+            return "Group settings saved";
+        });
+    }
+
+    CompletableFuture<String> sendGroup(String group, String body) {
+        return broadcastAction(() -> {
+            if (!broadcasts().groups().containsKey(group)) throw new IllegalArgumentException("Select a configured group");
+            var rf = broadcastRf();
+            if (rf == null) throw new IOException("Connect the selected RF transport and configure an APRS identity");
+            if (rf.route().source().toString().equalsIgnoreCase(group)) {
+                throw new IllegalArgumentException("The group address matches the local APRS identity");
+            }
+            submitBroadcast(rf, AprsBroadcast.encodeGroup(rf.route(), group, body), "Group message");
+            broadcasts.groupMessage(new BroadcastStore.GroupMessage(group, rf.route().source().toString(),
+                    body, "", clock.instant(), true));
+            return "Submitted over RF · delivery unconfirmed";
+        });
+    }
+
+    CompletableFuture<String> saveBulletin(String key, Bulletin bulletin, int minutes, boolean send) {
+        return broadcastAction(() -> {
+            String id = key == null ? java.util.UUID.randomUUID().toString() : key;
+            var previous = broadcasts().outgoing().get(id);
+            var next = new BroadcastStore.Outgoing(bulletin, minutes, previous == null ? null : previous.last(), "Saved");
+            broadcasts.outgoing(id, next);
+            if (activeBulletins().contains(id)) bulletinSchedule.start(id, minutes, clock.instant());
+            return send ? transmitBulletin(id, next, broadcastRf()) : "Outgoing bulletin saved";
+        });
+    }
+
+    enum BulletinAction { SEND, START, STOP, REMOVE }
+
+    CompletableFuture<String> manageBulletin(String key, BulletinAction action) {
+        return broadcastAction(() -> {
+            var entry = broadcasts().outgoing().get(key);
+            if (entry == null) throw new IllegalArgumentException("Select an outgoing bulletin");
+            return switch (action) {
+                case SEND -> transmitBulletin(key, entry, broadcastRf());
+                case START -> {
+                    var rf = broadcastRf();
+                    var now = clock.instant();
+                    bulletinSchedule.connection(rf == null ? null : rf.connection(),
+                            rf == null ? 0 : rf.generation(), broadcasts().outgoing(), now);
+                    bulletinSchedule.start(key, entry.minutes(), now);
+                    yield "Periodic RF transmission enabled for this session";
+                }
+                case STOP -> {
+                    bulletinSchedule.stop(key);
+                    yield "Periodic transmission stopped";
+                }
+                case REMOVE -> {
+                    bulletinSchedule.stop(key);
+                    broadcasts.outgoing(key, null);
+                    yield "Outgoing bulletin removed";
+                }
+            };
+        });
+    }
+
+    private record BroadcastRf(RfTransport connection, long generation, PositionBeacon.Content route) {}
+
+    private synchronized BroadcastRf broadcastRf() {
+        var route = messageRoute();
+        long generation = client == null ? 0 : client.connectedSession();
+        return running && route != null && generation != 0 ? new BroadcastRf(client, generation, route) : null;
+    }
+
+    private synchronized boolean currentBroadcastRf(BroadcastRf rf) {
+        return running && client == rf.connection() && client.connectedSession() == rf.generation()
+                && rf.route().equals(messageRoute());
+    }
+
+    private void submitBroadcast(BroadcastRf rf, byte[] frame, String type) throws IOException {
+        if (!rf.connection().sendRawFrame(frame, () -> currentBroadcastRf(rf))) {
+            throw new IOException("RF connection or APRS settings changed before submission");
+        }
+        monitor.submittedBroadcast(AprsReceiver.decode(clock.instant(), rf.connection().transmitPort(), frame),
+                rf.connection().protocol(), type);
+    }
+
+    private String transmitBulletin(String key, BroadcastStore.Outgoing entry, BroadcastRf rf) throws IOException {
+        Instant last = entry.last();
+        String status;
+        try {
+            if (rf == null) throw new IOException("Connect the selected RF transport and configure an APRS identity");
+            submitBroadcast(rf, entry.bulletin().encode(rf.route()), entry.bulletin().kind().toString());
+            last = clock.instant();
+            bulletinSchedule.sent(key, entry.minutes(), last);
+            status = "Submitted over RF · delivery unconfirmed";
+        } catch (IOException failure) {
+            status = "Submission failed · " + failure.getMessage();
+        }
+        broadcasts.outgoing(key, new BroadcastStore.Outgoing(entry.bulletin(), entry.minutes(), last, status));
+        return status;
+    }
+
+    private void bulletinTick() {
+        try {
+            var rf = broadcastRf();
+            var outgoing = broadcasts().outgoing();
+            var due = bulletinSchedule.next(rf == null ? null : rf.connection(),
+                    rf == null ? 0 : rf.generation(), outgoing, clock.instant());
+            if (due != null) transmitBulletin(due, outgoing.get(due), rf);
+        } catch (IOException | RuntimeException failure) {
+            broadcastFailure(failure);
+        }
+    }
+
+    private void broadcastFailure(Exception failure) {
+        broadcastWarning = failure.getMessage();
+        LOG.log(System.Logger.Level.WARNING, "APRS broadcast operation failed", failure);
+    }
+
+    private String receiveBroadcast(PacketEvent packet, RfFrame frame, PositionBeacon.Content route) {
+        var envelope = packet.messageEnvelope();
+        if (envelope == null) return null;
+        var bulletin = AprsBroadcast.bulletin(envelope);
+        String to = envelope.addressee().toUpperCase(java.util.Locale.ROOT);
+        if (bulletin == null) {
+            var direct = packet.message();
+            if (route != null && direct != null
+                    && route.source().callsign().equals(direct.recipient().callsign())) return null;
+            if (broadcastRestored && !Boolean.TRUE.equals(broadcasts().groups().get(to))) return null;
+            if (route != null && route.source().equals(envelope.sender())) return "Ignored: local group echo";
+        }
+        if (!broadcastReceives.tryAcquire()) {
+            broadcastWarning = "Incoming APRS broadcast storage queue is full";
+            return broadcastWarning;
+        }
+        String transport = frame == null ? transportName() : frame.protocol();
+        broadcastWorker.execute(() -> {
+            try {
+                if (bulletin == null) broadcasts.receiveGroup(envelope, packet.receivedAt());
+                else broadcasts.receive(bulletin, envelope.sender().toString(), packet.receivedAt(), transport,
+                        route == null || !route.source().equals(envelope.sender()));
+            } catch (IOException | RuntimeException failure) {
+                broadcastFailure(failure);
+            } finally {
+                broadcastReceives.release();
+            }
+        });
+        return bulletin == null ? "Group message · no automatic acknowledgment" : "Bulletin received";
     }
 
     String objectStatus() { return objectStatus; }
@@ -751,10 +1026,10 @@ final class PluginSession implements AutoCloseable {
     }
 
     private void acceptPacket(PacketEvent packet, RfFrame frame, boolean fromInternet) {
-        String decision = null;
         var route = messageRoute();
+        String decision = receiveBroadcast(packet, frame, route);
         entities.accept(packet);
-        if (packet.type() == PacketEvent.Type.MESSAGE) {
+        if (decision == null && packet.type() == PacketEvent.Type.MESSAGE) {
             try {
                 decision = fromInternet ? messages.receiveInternet(packet, route) : messages.receive(packet, route);
             } catch (IOException failure) {
@@ -855,6 +1130,7 @@ final class PluginSession implements AutoCloseable {
             }
             closed = true;
             running = false;
+            notifications.close();
             connectionGeneration++;
             beacons.close();
             closeInternet();
@@ -864,13 +1140,16 @@ final class PluginSession implements AutoCloseable {
                 client = null;
             }
             beaconWorker.shutdownNow();
-            messageWorker.shutdownNow();
+            messageWorker.shutdown();
+            broadcastWorker.execute(bulletinSchedule::stopAll);
+            broadcastWorker.shutdown();
             persistence.shutdownNow();
         }
         // Socket close releases stalled writes. Let completed transmissions finish updating their history.
         try {
             if (!beaconWorker.awaitTermination(1, TimeUnit.SECONDS)
-                    || !messageWorker.awaitTermination(1, TimeUnit.SECONDS)) {
+                    || !messageWorker.awaitTermination(1, TimeUnit.SECONDS)
+                    || !broadcastWorker.awaitTermination(1, TimeUnit.SECONDS)) {
                 LOG.log(System.Logger.Level.WARNING, "APRS transmit workers did not stop promptly");
             }
         } catch (InterruptedException interrupted) {

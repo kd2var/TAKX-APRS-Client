@@ -1,6 +1,8 @@
 package org.takx.aprs.plugin;
 
 import java.awt.EventQueue;
+import gov.takx.api.notification.INotificationService;
+import gov.takx.api.notification.Notification;
 import java.nio.file.Path;
 import java.time.Clock;
 import java.util.List;
@@ -25,7 +27,7 @@ import jakarta.inject.Inject;
 
 @AppPlugin(
     spec = @PluginSpecification(
-        family = "org.takx.aprs", type = "AprsClient", version = "0.7.0",
+        family = "org.takx.aprs", type = "AprsClient", version = "0.8.2",
         iconPath = "aprs/table0/symbol_29.png", minimumSupportedVersion = SupportedPlatformVersion.V5_8
     ),
     descriptor = @PluginDescriptor(name = "APRS Client", description = "APRS client for TAK-X providing station tracking, two-way messaging, position beaconing, object management, and raw packet monitoring.")
@@ -47,15 +49,17 @@ public class AprsClientPlugin extends AAppPlugin {
     private gov.takx.api.ui.IDeviceMenuSpaceManager publishMenu;
     private javax.swing.JMenuItem publishItem;
     private boolean panelRegistered;
+    private INotificationService nativeNotifications;
     private boolean messagesPanelRegistered;
 
     @Inject
     public AprsClientPlugin(IUISpaceManager ui, IMapObjectManager mapObjects, IIconSetManager iconSets,
-                            gov.takx.api.configuration.IProgramEnvironment environment) {
+                            gov.takx.api.configuration.IProgramEnvironment environment, INotificationService nativeNotifications) {
         this(ui, mapObjects, iconSets,
                 Path.of(System.getProperty("takx.aprs.dataDir",
                         Path.of(System.getProperty("user.home"), ".takx-aprs-client").toString())),
                 Clock.systemUTC());
+        this.nativeNotifications = nativeNotifications;
         LocalTimeDisplay.useHostLocalZone(environment.getLocalTimeZone());
     }
 
@@ -119,6 +123,7 @@ public class AprsClientPlugin extends AAppPlugin {
                         .setExternalizable(false).build();
                 ui.addComponent(messagesDescriptor, messagesPanel);
                 messagesPanelRegistered = true;
+                panel.setOpenMessagesAction(() -> ui.showComponent(messagesPanel));
                 render();
                 refresh = new Timer(500, event -> render());
                 refresh.start();
@@ -143,7 +148,25 @@ public class AprsClientPlugin extends AAppPlugin {
         panel.refreshEntities(entities);
         panel.refresh(stations, own);
         messagesPanel.refresh();
+        if (nativeNotifications != null) {
+            session.notifications.showPending(alert -> nativeNotifications.show(
+                    new Notification(alert.preview(), Notification.Type.Info, false)));
+        }
+        session.notifications.activateDesktopActions(this::openDesktopNotification);
         syncPublishMenu(selectedPoint());
+    }
+
+    private void openDesktopNotification(AprsNotifications.Alert alert) {
+        boolean bulletin = alert.category() == AprsNotifications.Category.BULLETIN;
+        var dock = bulletin ? panel : messagesPanel;
+        if (bulletin ? !panel.openBulletin(alert) : !messagesPanel.openReceived(alert)) return;
+        ui.showComponent(dock);
+        var window = javax.swing.SwingUtilities.getWindowAncestor(dock);
+        if (window instanceof java.awt.Frame frame
+                && (frame.getExtendedState() & java.awt.Frame.ICONIFIED) != 0) {
+            frame.setExtendedState(frame.getExtendedState() & ~java.awt.Frame.ICONIFIED);
+        }
+        if (window != null) window.toFront();
     }
 
     private void openMessage(Address address) {

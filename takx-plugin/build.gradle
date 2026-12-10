@@ -5,7 +5,7 @@ plugins {
 version = rootProject.version
 
 // Preserve earlier release output directories even when cleaning this version.
-layout.buildDirectory.set(layout.projectDirectory.dir('build-0.7.0'))
+layout.buildDirectory.set(layout.projectDirectory.dir("build-${version}"))
 
 java {
     toolchain {

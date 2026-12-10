@@ -84,6 +84,10 @@ final class PacketMonitor {
         add(event, new Observation("TX", protocol, "Beacon submitted via " + protocol, "Delivery unconfirmed"));
     }
 
+    synchronized void submittedBroadcast(PacketEvent event, String protocol, String type) {
+        add(event, new Observation("TX", protocol, type + " submitted via " + protocol, "Delivery unconfirmed"));
+    }
+
     private void add(PacketEvent event, Observation observation) {
         if (events.size() == capacity) {
             observations.remove(events.removeFirst());

@@ -15,7 +15,7 @@ public record PacketEvent(Instant receivedAt, int radioPort, byte[] rawAx25, Ax2
                           Type type, AprsDecoder.Report report, String comment,
                           Map<WeatherField, String> weather, ParseError error, String weatherReportTime) {
     public enum Direction { RX }
-    public enum Type { POSITION, MIC_E, WEATHER, OBJECT, ITEM, STATUS, MESSAGE, TELEMETRY, UNKNOWN }
+    public enum Type { POSITION, MIC_E, WEATHER, OBJECT, ITEM, STATUS, MESSAGE, BULLETIN, TACTICAL_MESSAGE, TELEMETRY, UNKNOWN }
     public enum Layer { AX25, TNC2, APRS }
     public enum WeatherField {
         WIND_DIRECTION, WIND_SPEED, WIND_GUST, TEMPERATURE, HUMIDITY, BAROMETER,
@@ -48,6 +48,10 @@ public record PacketEvent(Instant receivedAt, int radioPort, byte[] rawAx25, Ax2
     }
     public AprsMessage.Reception messageReception() {
         return type == Type.MESSAGE && error == null && frame != null ? AprsMessage.decodeReception(frame) : null;
+    }
+    public AprsMessage.Envelope messageEnvelope() {
+        return error == null && frame != null && (type == Type.MESSAGE || type == Type.BULLETIN || type == Type.TACTICAL_MESSAGE)
+                ? AprsMessage.envelope(frame) : null;
     }
     public String information() { return frame == null ? null : frame.informationText(); }
 }

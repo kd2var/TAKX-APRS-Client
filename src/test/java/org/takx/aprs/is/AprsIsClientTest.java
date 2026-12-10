@@ -43,7 +43,7 @@ public class AprsIsClientTest {
             assertEquals("Disconnected", client.state().status());
         }
         assertTrue(AprsIsClient.login(config(true, false, "12345"), FILTER)
-                .contains("pass -1 vers TAKX-APRS 0.7.0 filter r/-33.50000/-72.25000/100.00"));
+                .contains("pass -1 vers TAKX-APRS 0.8.2 filter r/-33.50000/-72.25000/100.00"));
         assertFalse(config.toString().contains("12345"));
         assertThrows(IllegalArgumentException.class,
                 () -> new AprsIsClient.Config("localhost", 10152, ID, true, false, ""));

@@ -2,9 +2,9 @@ plugins {
     id 'java-library'
 }
 
-version = '0.7.0'
+version = '0.8.2'
 
-layout.buildDirectory.set(layout.projectDirectory.dir('build-0.7.0'))
+layout.buildDirectory.set(layout.projectDirectory.dir("build-${version}"))
 
 java {
     toolchain {

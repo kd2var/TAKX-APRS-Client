@@ -23,8 +23,20 @@ import org.takx.aprs.core.Ax25Decoder.Address;
 final class AprsMessagesPanel extends JPanel {
     private static final long serialVersionUID = 1L;
     private final PluginSession session;
+    private final java.awt.CardLayout cards = new java.awt.CardLayout();
+    private final GroupMessagesPanel groupPanel;
+    private final JPanel directPanel = new JPanel(new BorderLayout());
+    private final JComboBox<Object> services = new JComboBox<>();
+    private final JButton serviceHelp = new JButton("Service Commands");
+    private ServiceCatalog.Service service;
+    private Address manualPeer;
+    private boolean sendingService;
     private final JComboBox<Address> conversations = new JComboBox<>();
     private final JTextArea history = new JTextArea(16, 36);
+    private final JScrollPane historyScroll = new JScrollPane(history);
+    private Address historyPeer;
+    private final JLabel unreadSummary = new JLabel();
+    private final JButton groupMessages = new JButton("Group Messages");
     private final JTextField message = new JTextField();
     private final JLabel status = new JLabel(" ");
     private final JButton send = new JButton("Send APRS Message");
@@ -40,17 +52,14 @@ final class AprsMessagesPanel extends JPanel {
     private Object highlight;
     private boolean renderingHistory;
 
-    private record IncomingKey(Address sender, Address recipient, String number, java.time.Instant time, String text) {
-        IncomingKey(MessageService.Entry entry) {
-            this(entry.sender(), entry.recipient(), entry.number(), entry.time(), entry.text());
-        }
-    }
-
     private record MessageRange(int start, int end, MessageService.Entry entry) {}
 
     AprsMessagesPanel(PluginSession session, Runnable showStations) {
-        super(new BorderLayout());
         this.session = session;
+        setLayout(cards);
+        add(directPanel, "direct");
+        groupPanel = new GroupMessagesPanel(session, () -> cards.show(this, "direct"));
+        add(groupPanel, "group");
         var controls = new JPanel(new FlowLayout(FlowLayout.LEADING));
         var newMessage = new JButton("New APRS Message");
         newMessage.addActionListener(event -> promptDestination());
@@ -61,14 +70,31 @@ final class AprsMessagesPanel extends JPanel {
         controls.add(newMessage);
         controls.add(stations);
         controls.add(retry);
+        groupMessages.addActionListener(event -> cards.show(this, "group"));
+        controls.add(groupMessages);
+        BroadcastUi.button(controls, "Mark All Messages Read", () -> {
+            session.readPersonal(session.messages().history().stream().filter(MessageService.Entry::unread).toList());
+            session.readGroups(session.broadcasts().history().stream().filter(BroadcastStore.GroupMessage::unread).toList());
+        });
         var top = new JPanel(new GridLayout(0, 1));
         top.add(controls);
+        top.add(unreadSummary);
         top.add(conversations);
+        conversations.setRenderer(new javax.swing.DefaultListCellRenderer() {
+            @Override public java.awt.Component getListCellRendererComponent(javax.swing.JList<?> list, Object value,
+                    int index, boolean selected, boolean focused) {
+                super.getListCellRendererComponent(list, value, index, selected, focused);
+                if (value instanceof Address address && displayed != null) {
+                    setText(AprsNotifications.label(address.toString(), displayed.stream()
+                            .filter(entry -> entry.unread() && address.equals(entry.peer())).count()));
+                }
+                return this;
+            }
+        });
         openIncoming.setVisible(false);
         openIncoming.addActionListener(event -> {
-            if (!unreadConversations.isEmpty()) {
-                openConversation(unreadConversations.iterator().next());
-            }
+            unreadConversations.stream().filter(address -> !address.equals(peer)).findFirst()
+                    .ifPresent(this::openConversation);
         });
         top.add(openIncoming);
         var actions = new JButton("Message Actions");
@@ -95,10 +121,14 @@ final class AprsMessagesPanel extends JPanel {
             }
         });
         top.add(management);
-        add(top, BorderLayout.NORTH);
+        directPanel.add(top, BorderLayout.NORTH);
         conversations.addActionListener(event -> {
             if (!updatingConversations) {
                 peer = (Address) conversations.getSelectedItem();
+                if (service != null && !AprsMessage.stationAddress(service.destination()).equals(peer)) {
+                    manualPeer = peer;
+                    services.setSelectedIndex(0);
+                }
                 updateHistory();
             }
         });
@@ -130,10 +160,22 @@ final class AprsMessagesPanel extends JPanel {
                 }
             }
         });
-        add(new JScrollPane(history));
+        directPanel.add(historyScroll);
 
         var footer = new JPanel(new GridLayout(0, 1));
-        footer.add(new JLabel("APRS RF messages"));
+        var serviceRow = BroadcastUi.row();
+        var serviceLabel = new JLabel("APRS Services & Bots");
+        serviceLabel.setLabelFor(services);
+        serviceRow.add(serviceLabel);
+        services.addItem("Manual messaging");
+        ServiceCatalog.SERVICES.forEach(services::addItem);
+        services.addActionListener(event -> selectService(services.getSelectedItem() instanceof ServiceCatalog.Service next
+                ? next : null));
+        serviceRow.add(services);
+        serviceHelp.setVisible(false);
+        serviceHelp.addActionListener(event -> showServiceHelp());
+        serviceRow.add(serviceHelp);
+        footer.add(serviceRow);
         var compose = new JPanel(new BorderLayout(6, 0));
         var textLabel = new JLabel("Message text");
         textLabel.setLabelFor(message);
@@ -145,9 +187,67 @@ final class AprsMessagesPanel extends JPanel {
         sendRow.add(send);
         footer.add(sendRow);
         footer.add(status);
-        add(footer, BorderLayout.SOUTH);
+        directPanel.add(footer, BorderLayout.SOUTH);
         send.addActionListener(event -> send());
         refresh();
+    }
+
+    private void selectService(ServiceCatalog.Service next) {
+        if (next != null && service == null) manualPeer = peer;
+        service = next;
+        peer = service == null ? manualPeer : AprsMessage.stationAddress(service.destination());
+        serviceHelp.setVisible(service != null);
+        status.setText(service == null ? " " : service.description());
+        updateConversations(session.messages().history());
+    }
+
+    private void showServiceHelp() {
+        if (service == null) return;
+        var current = service;
+        var form = new JPanel(new BorderLayout(4, 4));
+        var help = new JTextArea(current.help(), 10, 42);
+        help.setEditable(false);
+        help.setLineWrap(true);
+        help.setWrapStyleWord(true);
+        help.setCaretPosition(0);
+        form.add(new JScrollPane(help));
+        var examples = new JComboBox<>(current.examples().toArray(String[]::new));
+        var actions = BroadcastUi.row();
+        actions.add(examples);
+        BroadcastUi.button(actions, "Insert Example", () -> {
+            if (insertServiceExample((String) examples.getSelectedItem())) {
+                var dialog = javax.swing.SwingUtilities.getWindowAncestor(form);
+                if (dialog != null) dialog.dispose();
+            }
+        });
+        var url = new JTextField(current.documentation());
+        url.setEditable(false);
+        var links = new JPanel(new BorderLayout(4, 4));
+        links.add(url);
+        var linkButton = new JButton("Open Documentation");
+        linkButton.addActionListener(event -> {
+            if (!java.awt.Desktop.isDesktopSupported()) return;
+            java.util.concurrent.CompletableFuture.runAsync(() -> {
+                try {
+                    java.awt.Desktop.getDesktop().browse(java.net.URI.create(current.documentation()));
+                } catch (IOException | RuntimeException failure) {
+                    java.awt.EventQueue.invokeLater(() -> status.setText(failure.getMessage()));
+                }
+            });
+        });
+        links.add(linkButton, BorderLayout.EAST);
+        var bottom = new JPanel(new BorderLayout());
+        bottom.add(actions, BorderLayout.NORTH);
+        bottom.add(links, BorderLayout.SOUTH);
+        form.add(bottom, BorderLayout.SOUTH);
+        JOptionPane.showMessageDialog(this, form, current.toString(), JOptionPane.PLAIN_MESSAGE);
+    }
+
+    boolean insertServiceExample(String example) {
+        if (!message.getText().isEmpty() && JOptionPane.showConfirmDialog(this, "Replace the unsent message?",
+                "Insert APRS Service Example", JOptionPane.YES_NO_OPTION) != JOptionPane.YES_OPTION) return false;
+        message.setText(example);
+        return true;
     }
 
     private void promptDestination() {
@@ -176,13 +276,16 @@ final class AprsMessagesPanel extends JPanel {
     }
 
     void openConversation(Address address) {
+        cards.show(this, "direct");
+        boolean fromService = service != null;
+        if (fromService) services.setSelectedIndex(0);
         try {
             session.messages().openConversation(address);
         } catch (IOException failure) {
             status.setText(failure.getMessage());
             return;
         }
-        if (!address.equals(peer)) {
+        if (!fromService && !address.equals(peer)) {
             message.setText("");
         }
         peer = address;
@@ -191,44 +294,72 @@ final class AprsMessagesPanel extends JPanel {
         java.awt.EventQueue.invokeLater(message::requestFocusInWindow);
     }
 
+    boolean openReceived(AprsNotifications.Alert alert) {
+        if (alert.category() == AprsNotifications.Category.GROUP) {
+            if (!groupPanel.openReceived(alert)) return false;
+            cards.show(this, "group");
+            return true;
+        }
+        var match = session.messages().history().stream().filter(entry -> !entry.outgoing()
+                && entry.sender().toString().equals(alert.sender()) && entry.recipient().toString().equals(alert.address())
+                && entry.time().equals(alert.time()) && entry.text().equals(alert.text())
+                && java.util.Objects.equals(entry.number(), alert.number())).findFirst().orElse(null);
+        if (match == null) return false;
+        cards.show(this, "direct");
+        if (service != null) services.setSelectedIndex(0);
+        if (!match.peer().equals(peer)) message.setText("");
+        peer = match.peer();
+        updateConversations(session.messages().history());
+        ranges.stream().filter(range -> match.sameMessage(range.entry())).findFirst()
+                .ifPresent(range -> history.setCaretPosition(range.start()));
+        return true;
+    }
+
     void refresh() {
+        groupPanel.refresh();
+        long groupsUnread = session.broadcasts().history().stream().filter(BroadcastStore.GroupMessage::unread).count();
+        groupMessages.setText(AprsNotifications.label("Group Messages", groupsUnread));
         var entries = session.messages().history();
+        long personalUnread = entries.stream().filter(MessageService.Entry::unread).count();
+        unreadSummary.setText("Unread messages · Personal " + personalUnread + " · Groups " + groupsUnread);
         if (displayed != entries || !displayedPeers.equals(session.messages().conversations())) {
             updateConversations(entries);
+        }
+        if (AprsNotifications.viewed(history)) {
+            session.readPersonal(entries.stream().filter(entry -> entry.unread() && entry.peer().equals(peer)).toList());
         }
     }
 
     private void updateConversations(List<MessageService.Entry> entries) {
-        if (displayed != null) {
-            var previous = displayed.stream().filter(entry -> !entry.outgoing()).map(IncomingKey::new)
-                    .collect(java.util.stream.Collectors.toSet());
-            entries.stream().filter(entry -> !entry.outgoing() && !entry.peer().equals(peer))
-                    .filter(entry -> !previous.contains(new IncomingKey(entry)))
-                    .forEach(entry -> unreadConversations.add(entry.peer()));
-        }
         displayed = entries;
         displayedPeers = session.messages().conversations();
-        unreadConversations.retainAll(displayedPeers);
-        var selected = peer != null && displayedPeers.contains(peer) ? peer
+        unreadConversations.clear();
+        entries.stream().filter(MessageService.Entry::unread).forEach(entry -> unreadConversations.add(entry.peer()));
+        var available = new ArrayList<>(displayedPeers);
+        if (service != null && !available.contains(peer)) available.add(peer);
+        var selected = peer != null && available.contains(peer) ? peer
                 : displayedPeers.isEmpty() ? null : displayedPeers.get(displayedPeers.size() - 1);
         updatingConversations = true;
         try {
-            conversations.setModel(new javax.swing.DefaultComboBoxModel<>(displayedPeers.toArray(Address[]::new)));
+            var existing = conversations.getModel();
+            if (!available.equals(java.util.stream.IntStream.range(0, existing.getSize())
+                    .mapToObj(existing::getElementAt).toList())) {
+                conversations.setModel(new javax.swing.DefaultComboBoxModel<>(available.toArray(Address[]::new)));
+            }
             conversations.setSelectedItem(selected);
             peer = selected;
         } finally {
             updatingConversations = false;
         }
+        conversations.repaint();
         updateHistory();
     }
 
     private void updateHistory() {
-        unreadConversations.remove(peer);
-        openIncoming.setVisible(!unreadConversations.isEmpty());
-        if (!unreadConversations.isEmpty()) {
-            openIncoming.setText("New APRS message from " + unreadConversations.iterator().next());
-        }
-        send.setEnabled(peer != null);
+        var nextUnread = unreadConversations.stream().filter(address -> !address.equals(peer)).findFirst();
+        openIncoming.setVisible(nextUnread.isPresent());
+        nextUnread.ifPresent(address -> openIncoming.setText("New APRS message from " + address));
+        send.setEnabled(peer != null && !sendingService);
         message.setEnabled(peer != null);
         var selected = selectedMessage();
         var nextRanges = new ArrayList<MessageRange>();
@@ -249,6 +380,11 @@ final class AprsMessagesPanel extends JPanel {
         }
         String next = text.toString();
         int caret = history.getCaretPosition();
+        var scroll = historyScroll.getVerticalScrollBar();
+        int scrollPosition = scroll.getValue();
+        boolean keepScroll = java.util.Objects.equals(historyPeer, peer)
+                && scrollPosition + scroll.getVisibleAmount() < scroll.getMaximum() - 2;
+        historyPeer = peer;
         int offset = selection == null ? 0 : caret - selection.start();
         ranges = nextRanges;
         var retained = nextRanges.stream().filter(range -> range.entry().sameMessage(selected)).findFirst().orElse(null);
@@ -259,6 +395,7 @@ final class AprsMessagesPanel extends JPanel {
                 int place = retained != null ? Math.min(Math.max(offset, 0), retained.end() - retained.start() - 1)
                         + retained.start() : selected == null ? next.length() : Math.min(caret, next.length());
                 history.setCaretPosition(place);
+                if (keepScroll) scroll.setValue(scrollPosition);
             }
             setSelection(retained);
         } finally {
@@ -356,7 +493,8 @@ final class AprsMessagesPanel extends JPanel {
             menu.addSeparator();
         }
         var conversation = peer;
-        addAction(menu, "Delete conversation", conversation != null, () -> {
+        addAction(menu, "Delete conversation", conversation != null && displayedPeers.contains(conversation), () -> {
+            if (service != null) services.setSelectedIndex(0);
             session.messages().deleteConversation(conversation);
             message.setText("");
             peer = null;
@@ -364,6 +502,7 @@ final class AprsMessagesPanel extends JPanel {
         addAction(menu, "Clear APRS history…", !displayedPeers.isEmpty(), () -> {
             if (JOptionPane.showConfirmDialog(this, "Delete all APRS conversations and messages, and cancel pending retries?",
                     "Clear APRS History", JOptionPane.YES_NO_OPTION, JOptionPane.WARNING_MESSAGE) == JOptionPane.YES_OPTION) {
+                if (service != null) services.setSelectedIndex(0);
                 session.messages().clear();
                 message.setText("");
                 peer = null;
@@ -395,7 +534,26 @@ final class AprsMessagesPanel extends JPanel {
     }
 
     private void send() {
-        if (peer == null) {
+        if (peer == null || sendingService) {
+            return;
+        }
+        if (service != null) {
+            Address destination = peer;
+            String body = message.getText();
+            sendingService = true;
+            send.setEnabled(false);
+            var operation = session.broadcastAction(() -> {
+                session.queueMessage(destination, body);
+                return "Queued for " + session.transportName();
+            });
+            BroadcastUi.report(operation, status, () -> {
+                if (message.getText().equals(body)) message.setText("");
+                refresh();
+            });
+            operation.whenComplete((result, failure) -> java.awt.EventQueue.invokeLater(() -> {
+                sendingService = false;
+                updateHistory();
+            }));
             return;
         }
         try {

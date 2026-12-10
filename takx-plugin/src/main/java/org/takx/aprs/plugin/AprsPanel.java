@@ -72,6 +72,9 @@ final class AprsPanel extends JPanel {
     private final StationInfoPanel stationInfo;
     private Consumer<Address> openMessage;
     private final EntityPanel entityPanel;
+    private final BulletinsPanel bulletins;
+    private final JPanel messagesPage = new JPanel(new FlowLayout(FlowLayout.LEADING));
+    private final JButton openMessages = new JButton("Open APRS Messages");
     private final JPanel publishedPanel = new JPanel(new BorderLayout());
     private final javax.swing.JList<PublishedObjects.Publication> publishedList = new javax.swing.JList<>();
     private final JTextArea publishedDetails = new JTextArea(10, 36);
@@ -116,15 +119,34 @@ final class AprsPanel extends JPanel {
         publishedList.putClientProperty("html.disable", Boolean.TRUE);
         publishedDetails.setEditable(false);
         publishedList.addListSelectionListener(event -> refreshPublicationDetails());
-        publishedPanel.add(new JSplitPane(JSplitPane.VERTICAL_SPLIT, new JScrollPane(publishedList),
+        var publishedScroll = new JScrollPane(publishedList);
+        publishedScroll.setColumnHeaderView(new JLabel(" Published object · Source · Status"));
+        publishedPanel.add(new ObjectDivider(session.uiFile("published-object-divider"), publishedScroll,
                 new JScrollPane(publishedDetails)));
         tabs.addTab("My Published Objects", publishedPanel);
         tabs.addTab("Packet Monitor", packetPanel());
+        bulletins = new BulletinsPanel(session);
+        tabs.addTab("Bulletins", bulletins);
+        messagesPage.add(openMessages);
+        openMessages.setEnabled(false);
+        tabs.addTab("Messages", messagesPage);
+        tabs.addTab("Notifications", session.notifications.settingsPanel());
         tabs.addTab("Beacon Configuration", beaconPanel);
         tabs.addTab("Object Settings", objectSettingsPanel());
         tabs.addTab("Connection Settings", connectionPanel());
         add(tabs);
         stationTable.setRowHeight(28);
+    }
+
+    boolean openBulletin(AprsNotifications.Alert alert) {
+        if (!bulletins.openReceived(alert)) return false;
+        tabs.setSelectedComponent(bulletins);
+        return true;
+    }
+
+    void setOpenMessagesAction(Runnable open) {
+        openMessages.setEnabled(true);
+        openMessages.addActionListener(event -> open.run());
     }
 
     void setStationMessageAction(Consumer<Address> action) {
@@ -522,12 +544,20 @@ final class AprsPanel extends JPanel {
         }
     }
 
+    private void updateTabTitle(JPanel page, String title) {
+        int index = tabs.indexOfComponent(page);
+        if (!title.equals(tabs.getTitleAt(index))) tabs.setTitleAt(index, title);
+    }
+
     void refresh(List<Station> next) {
         refresh(next, null);
     }
 
     void refresh(List<Station> next, Coordinates own) {
-        status.setText("APRS Client 0.7.0 · " + session.transportName() + " · " + session.status());
+        bulletins.refresh();
+        updateTabTitle(bulletins, AprsNotifications.label("Bulletins", session.unreadBulletins()));
+        updateTabTitle(messagesPage, AprsNotifications.label("Messages", session.unreadMessages()));
+        status.setText("APRS Client 0.8.2 · " + session.transportName() + " · " + session.status());
         beaconStatus.setText("Beacon: " + session.beaconState().message());
         beaconPanel.refresh(own);
         internetPanel.refresh();

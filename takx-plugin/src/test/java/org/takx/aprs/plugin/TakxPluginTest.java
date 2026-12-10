@@ -46,7 +46,7 @@ public class TakxPluginTest {
         assertEquals(AutoStartMode.none, app.autoStartMode());
         assertEquals("org.takx.aprs", app.spec().family());
         assertEquals("AprsClient", app.spec().type());
-        assertEquals("0.7.0", app.spec().version());
+        assertEquals("0.8.2", app.spec().version());
     }
 
     @Test
@@ -105,6 +105,10 @@ public class TakxPluginTest {
 
     @Test
     public void startStopAndShutdownManagePanelOnTheDesktopThread() throws Exception {
+        var clock = Clock.fixed(START, ZoneOffset.UTC);
+        var history = new MessageService(folder.getRoot().toPath().resolve("messages.bin"), clock);
+        var route = new BeaconSettings("N1OWN", 15, false, 600, '/', '>', null, "", "APZTKX", "").content();
+        history.receiveInternet(Phase4DataTest.packet(START, ":N1OWN-15 :Unread on startup"), route);
         var add = new AtomicInteger();
         var remove = new AtomicInteger();
         var panels = new java.util.HashSet<>();
@@ -112,6 +116,9 @@ public class TakxPluginTest {
             assertTrue(EventQueue.isDispatchThread());
             return switch (method.getName()) {
                 case "addComponent" -> {
+                    var descriptor = (gov.takx.platform.ui.ComponentDescriptor) values[0];
+                    assertEquals(AprsIcons.pluginIcon(), descriptor.getIconUrl());
+                    assertTrue(descriptor.isToolbarButtonVisible());
                     assertTrue(panels.add(values[1]));
                     add.incrementAndGet();
                     yield null;

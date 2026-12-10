@@ -109,14 +109,14 @@ public class Phase4DataTest {
     public void keepsAndFiltersMalformedAndUnsupportedMonitorEvents() {
         var monitor = new PacketMonitor(2);
         var first = packet(START, ">First");
-        var unsupported = packet(START, ":BLN1     :Hi");
+        var unsupported = packet(START, ":BLNAWX   :Hi");
         var malformed = AprsReceiver.decode(START, 1, new byte[]{0x01, 0x02});
         for (PacketEvent event : List.of(first, unsupported, malformed)) {
             monitor.receive(event);
         }
         assertEquals(List.of(unsupported, malformed), monitor.snapshot());
         assertEquals(3, monitor.revision());
-        assertEquals("N0CALL-9>APRS,WIDE1-1*::BLN1     :Hi", PacketMonitor.raw(unsupported));
+        assertEquals("N0CALL-9>APRS,WIDE1-1*::BLNAWX   :Hi", PacketMonitor.raw(unsupported));
         assertEquals("0102", PacketMonitor.raw(malformed));
         assertTrue(PacketMonitor.matches(malformed, "malformed"));
         assertTrue(PacketMonitor.matches(unsupported, "N0call"));

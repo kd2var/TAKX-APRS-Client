@@ -9,7 +9,6 @@ import javax.swing.JLabel;
 import javax.swing.JList;
 import javax.swing.JPanel;
 import javax.swing.JScrollPane;
-import javax.swing.JSplitPane;
 import javax.swing.JTextArea;
 import javax.swing.ListSelectionModel;
 
@@ -62,7 +61,9 @@ final class EntityPanel extends JPanel {
         actions.add(centerButton);
         actions.add(centerStatus);
         add(actions, BorderLayout.SOUTH);
-        add(new JSplitPane(JSplitPane.VERTICAL_SPLIT, new JScrollPane(list), new JScrollPane(detail)));
+        var listScroll = new JScrollPane(list);
+        listScroll.setColumnHeaderView(new JLabel(" Object or item · Source · Status · Last heard"));
+        add(new ObjectDivider(session.uiFile("received-object-divider"), listScroll, new JScrollPane(detail)));
     }
 
     void refresh(List<EntityStore.Entity> entities) {

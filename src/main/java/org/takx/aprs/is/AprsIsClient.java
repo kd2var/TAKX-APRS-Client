@@ -160,7 +160,7 @@ public final class AprsIsClient implements AutoCloseable {
     private static String login(Config config, RangeFilter filter, boolean requestVerification) {
         return "user " + config.identity() + " pass "
                 + (requestVerification ? config.passcode() : "-1")
-                + " vers TAKX-APRS 0.7.0 filter " + filter.command();
+                + " vers TAKX-APRS 0.8.2 filter " + filter.command();
     }
 
     static boolean verified(String line, Address identity) {

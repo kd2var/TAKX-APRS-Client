@@ -28,7 +28,8 @@ import org.takx.aprs.receive.PacketEvent;
 final class MessageService {
     private static final int LEGACY_FORMAT = 0x41504d01;
     private static final int DELETION_FORMAT = 0x41504d02;
-    private static final int FORMAT = 0x41504d03;
+    private static final int CONVERSATION_FORMAT = 0x41504d03;
+    private static final int FORMAT = 0x41504d04;
     private static final int MAX_DELETED = 20_000;
     private static final int LIMIT = 5_000;
     private static final Duration EXPIRY = Duration.ofHours(1);
@@ -51,8 +52,18 @@ final class MessageService {
     }
 
     record Entry(boolean outgoing, Address sender, Address recipient, String text, String number, Instant time,
-                 Status status, int attempts, Instant next) {
+                 Status status, int attempts, Instant next, boolean unread) {
+        Entry(boolean outgoing, Address sender, Address recipient, String text, String number, Instant time,
+              Status status, int attempts, Instant next) {
+            this(outgoing, sender, recipient, text, number, time, status, attempts, next, false);
+        }
+
+        Entry read() {
+            return new Entry(outgoing, sender, recipient, text, number, time, status, attempts, next, false);
+        }
         Address peer() { return outgoing ? recipient : sender; }
+
+        private MessageKey key() { return new MessageKey(sender, recipient, text, number, time); }
 
         boolean sameMessage(Entry other) {
             return other != null && outgoing == other.outgoing && sender.equals(other.sender)
@@ -67,9 +78,11 @@ final class MessageService {
         }
 
         Entry with(Status status, int attempts, Instant next) {
-            return new Entry(outgoing, sender, recipient, text, number, time, status, attempts, next);
+            return new Entry(outgoing, sender, recipient, text, number, time, status, attempts, next, unread);
         }
     }
+
+    private record MessageKey(Address sender, Address recipient, String text, String number, Instant time) {}
 
     private record Submission(Entry reserved, byte[] wire) {}
 
@@ -82,8 +95,22 @@ final class MessageService {
     private int sequence;
     private boolean writable = true;
     private Entry writing;
+    private final java.util.function.Consumer<Entry> incoming;
+
+    synchronized void markRead(List<Entry> viewed) throws IOException {
+        var keys = new java.util.HashSet<MessageKey>();
+        viewed.stream().filter(Entry::unread).map(Entry::key).forEach(keys::add);
+        var entries = history.stream().map(entry -> entry.unread() && keys.contains(entry.key())
+                ? entry.read() : entry).toList();
+        if (!entries.equals(history)) save(entries, sequence, retry);
+    }
 
     MessageService(Path file, Clock clock) {
+        this(file, clock, entry -> {});
+    }
+
+    MessageService(Path file, Clock clock, java.util.function.Consumer<Entry> incoming) {
+        this.incoming = incoming;
         this.file = file;
         this.clock = clock;
     }
@@ -95,7 +122,7 @@ final class MessageService {
         var restored = new ArrayList<Entry>();
         try (var in = new DataInputStream(new BufferedInputStream(Files.newInputStream(file)))) {
             int format = in.readInt();
-            if (format != FORMAT && format != DELETION_FORMAT && format != LEGACY_FORMAT) {
+            if (format != FORMAT && format != CONVERSATION_FORMAT && format != DELETION_FORMAT && format != LEGACY_FORMAT) {
                 throw new IOException("Unsupported APRS message history");
             }
             var policy = new Retry(in.readInt(), in.readInt());
@@ -108,7 +135,7 @@ final class MessageService {
                 restored.add(new Entry(in.readBoolean(), AprsMessage.stationAddress(in.readUTF()),
                         AprsMessage.stationAddress(in.readUTF()), in.readUTF(), nullable(in.readUTF()),
                         Instant.ofEpochMilli(in.readLong()), Status.valueOf(in.readUTF()), in.readInt(),
-                        Instant.ofEpochMilli(in.readLong())));
+                        Instant.ofEpochMilli(in.readLong()), format == FORMAT && in.readBoolean()));
             }
             var restoredDeleted = new LinkedHashMap<String, Instant>();
             if (format != LEGACY_FORMAT) {
@@ -126,7 +153,7 @@ final class MessageService {
             }
             var peers = new java.util.LinkedHashSet<Address>();
             restored.forEach(entry -> peers.add(entry.peer()));
-            if (format == FORMAT) {
+            if (format >= CONVERSATION_FORMAT) {
                 int countPeers = in.readInt();
                 if (countPeers < 0 || countPeers > LIMIT) {
                     throw new IOException("Invalid APRS conversation count");
@@ -325,8 +352,10 @@ final class MessageService {
                 return "Ignored: duplicate in conversation " + sender + replyDecision;
             }
         }
-        append(new Entry(false, sender, message.recipient(), message.body(), number, packet.receivedAt(),
-                radio && exactRecipient && number != null ? Status.ACK_QUEUED : Status.RECEIVED, radio ? 0 : INTERNET_ONLY, now), sequence);
+        var accepted = new Entry(false, sender, message.recipient(), message.body(), number, packet.receivedAt(),
+                radio && exactRecipient && number != null ? Status.ACK_QUEUED : Status.RECEIVED, radio ? 0 : INTERNET_ONLY, now, true);
+        append(accepted, sequence);
+        incoming.accept(accepted);
         return "Accepted and saved in conversation " + sender
                 + (exactRecipient ? "" : " (different local SSID, ACK suppressed)") + replyDecision;
     }
@@ -483,6 +512,7 @@ final class MessageService {
                 out.writeUTF(entry.status().name());
                 out.writeInt(entry.attempts());
                 out.writeLong(entry.next().toEpochMilli());
+                out.writeBoolean(entry.unread());
             }
             out.writeInt(recent.size());
             for (var entry : recent.entrySet()) {

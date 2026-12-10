@@ -7,6 +7,7 @@ import java.util.Objects;
 import java.util.function.Consumer;
 
 import org.takx.aprs.agwpe.AgwpeFrame;
+import org.takx.aprs.core.AprsBroadcast;
 import org.takx.aprs.core.AprsDecoder;
 import org.takx.aprs.core.AprsMessage;
 import org.takx.aprs.core.Ax25Decoder;
@@ -78,7 +79,23 @@ public final class AprsReceiver implements Consumer<AgwpeFrame> {
         }
         try {
             if (type == PacketEvent.Type.MESSAGE) {
-                AprsMessage.decodeReception(frame);
+                var envelope = AprsMessage.envelope(frame);
+                if (AprsBroadcast.bulletin(envelope) != null) {
+                    type = PacketEvent.Type.BULLETIN;
+                } else {
+                    try {
+                        AprsMessage.decodeReception(frame);
+                    } catch (PacketDecodeException failure) {
+                        if (failure.reason() != PacketDecodeException.Reason.UNSUPPORTED) throw failure;
+                        try {
+                            AprsBroadcast.groupName(envelope.addressee());
+                        } catch (IllegalArgumentException unsupported) {
+                            throw failure;
+                        }
+                        AprsBroadcast.groupText(envelope);
+                        type = PacketEvent.Type.TACTICAL_MESSAGE;
+                    }
+                }
                 return new PacketEvent(receivedAt, radioPort, raw, frame, type, null, null, Map.of(), null);
             }
             AprsDecoder.Report report = AprsDecoder.decode(frame);

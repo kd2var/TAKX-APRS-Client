@@ -23,6 +23,7 @@ public record AprsMessage(Address recipient, Type type, String body, String numb
     }
 
     public record Reception(Address sender, AprsMessage message) {}
+    public record Envelope(Address sender, String addressee, String text) {}
 
     public static boolean isMessageInformation(String information) {
         if (information.startsWith(":")) {
@@ -33,6 +34,11 @@ public record AprsMessage(Address recipient, Type type, String body, String numb
     }
 
     public static Reception decodeReception(Ax25Decoder.UiFrame frame) {
+        var envelope = envelope(frame);
+        return new Reception(envelope.sender(), decode(envelope.addressee(), envelope.text()));
+    }
+
+    public static Envelope envelope(Ax25Decoder.UiFrame frame) {
         String information = frame.informationText();
         Address sender = frame.source();
         if (information.startsWith("}")) {
@@ -48,26 +54,34 @@ public record AprsMessage(Address recipient, Type type, String body, String numb
             }
             information = information.substring(separator + 1);
         }
-        return new Reception(sender, decode(information));
+        return envelope(sender, information);
     }
 
     public static AprsMessage decode(String information) {
+        var envelope = envelope(null, information);
+        return decode(envelope.addressee(), envelope.text());
+    }
+
+    private static Envelope envelope(Address sender, String information) {
         PacketDecodeException.require(information != null && information.length() >= 11
                 && information.charAt(0) == ':' && information.charAt(10) == ':',
                 "Invalid APRS message addressee field");
         String addressee = information.substring(1, 10).stripTrailing();
         PacketDecodeException.require(!addressee.isEmpty() && printable(addressee), "Invalid APRS message addressee");
-        Address recipient;
-        try {
-            recipient = stationAddress(addressee);
-        } catch (IllegalArgumentException nonStation) {
-            throw PacketDecodeException.unsupported("APRS bulletin, group or other non-station message");
-        }
         int end = information.length();
         while (end > 11 && (information.charAt(end - 1) == '\r' || information.charAt(end - 1) == '\n')) {
             end--;
         }
-        String text = information.substring(11, end);
+        return new Envelope(sender, addressee, information.substring(11, end));
+    }
+
+    private static AprsMessage decode(String addressee, String text) {
+        Address recipient;
+        try {
+            recipient = stationAddress(addressee);
+        } catch (IllegalArgumentException nonStation) {
+            throw PacketDecodeException.unsupported("APRS non-station message");
+        }
         var response = RESPONSE.matcher(text);
         if (response.matches() && (!text.contains("}") || text.endsWith("}") || response.group(2).length() == 2)) {
             return new AprsMessage(recipient, response.group(1).equals("ack") ? Type.ACK : Type.REJECT,
@@ -113,12 +127,12 @@ public record AprsMessage(Address recipient, Type type, String body, String numb
         return number;
     }
 
-    private static boolean validText(String body) {
+    static boolean validText(String body) {
         return body.length() <= 67 && printable(body)
                 && body.indexOf('|') < 0 && body.indexOf('~') < 0 && body.indexOf('{') < 0;
     }
 
-    private static boolean printable(String text) {
+    static boolean printable(String text) {
         return text.chars().allMatch(value -> value >= 32 && value <= 126);
     }
 }
