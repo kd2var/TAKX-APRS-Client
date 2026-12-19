@@ -239,6 +239,7 @@ public class DesktopNotificationTest {
             assertEquals(Integer.valueOf(1), activated.poll(3, TimeUnit.SECONDS));
             backend.close();
             for (var process : active) assertTrue(process.exited.await(3, TimeUnit.SECONDS));
+            assertTrue(backend.awaitStop(System.nanoTime() + TimeUnit.SECONDS.toNanos(3)));
             assertTrue(activated.isEmpty());
         }
     }

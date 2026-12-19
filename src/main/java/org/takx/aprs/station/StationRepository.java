@@ -95,6 +95,10 @@ public final class StationRepository {
     private final Clock clock;
     private final Config config;
     private final Map<Ax25Decoder.Address, Entry> entries = new HashMap<>();
+    private List<Station> cached;
+    private Instant cachedAt;
+    private Instant nextTransition;
+    private long revision;
     private Duration staleAfter;
     private Duration expireAfter;
 
@@ -126,6 +130,8 @@ public final class StationRepository {
             return Update.IGNORED;
         }
 
+        revision++;
+        cached = null;
         entry.lastHeard = received;
         entry.path = event.path();
         entry.reception = new Reception(event.destination(), event.type(), received);
@@ -208,6 +214,8 @@ public final class StationRepository {
                 append(entry.track, point, config.trackLimit());
             }
             entries.put(station.address(), entry);
+            revision++;
+            cached = null;
         }
     }
 
@@ -215,6 +223,7 @@ public final class StationRepository {
         if (window.isZero() || window.isNegative() || window.compareTo(expireAfter) > 0) {
             throw new IllegalArgumentException("Invalid station stale window");
         }
+        cached = null;
         staleAfter = window;
     }
 
@@ -223,6 +232,7 @@ public final class StationRepository {
         if (stale.isNegative() || stale.isZero() || expire.compareTo(stale) < 0) {
             throw new IllegalArgumentException("Retention must be at least the positive stale threshold");
         }
+        cached = null;
         staleAfter = stale;
         expireAfter = expire;
     }
@@ -236,13 +246,23 @@ public final class StationRepository {
 
     public synchronized List<Station> snapshots(boolean includeStale) {
         Instant now = clock.instant();
-        expireAt(now);
-        return entries.entrySet().stream().map(row -> snapshot(row.getKey(), row.getValue(), now))
-                .filter(station -> includeStale || !station.stale())
-                .sorted(Comparator.comparing(Station::lastHeard).reversed()
-                        .thenComparing(station -> station.address().toString()))
-                .toList();
+        if (cached == null || now.isBefore(cachedAt) || now.isAfter(nextTransition)) {
+            expireAt(now);
+            cachedAt = now;
+            nextTransition = Instant.MAX;
+            cached = entries.entrySet().stream().map(row -> snapshot(row.getKey(), row.getValue(), now))
+                    .sorted(Comparator.comparing(Station::lastHeard).reversed()
+                            .thenComparing(station -> station.address().toString()))
+                    .toList();
+            for (var station : cached) {
+                var deadline = station.lastHeard().plus(station.stale() ? expireAfter : staleAfter);
+                if (deadline.isBefore(nextTransition)) nextTransition = deadline;
+            }
+        }
+        return includeStale ? cached : cached.stream().filter(station -> !station.stale()).toList();
     }
+
+    public synchronized long revision() { return revision; }
 
     public synchronized int expire() {
         return expireAt(clock.instant());
@@ -259,6 +279,10 @@ public final class StationRepository {
     private int expireAt(Instant now) {
         int previous = entries.size();
         entries.values().removeIf(entry -> beyond(entry.lastHeard, now, expireAfter));
+        if (previous != entries.size()) {
+            revision++;
+            cached = null;
+        }
         return previous - entries.size();
     }
 

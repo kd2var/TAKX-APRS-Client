@@ -46,7 +46,7 @@ public class TakxPluginTest {
         assertEquals(AutoStartMode.none, app.autoStartMode());
         assertEquals("org.takx.aprs", app.spec().family());
         assertEquals("AprsClient", app.spec().type());
-        assertEquals("0.8.2", app.spec().version());
+        assertEquals("0.9.0", app.spec().version());
     }
 
     @Test
@@ -149,6 +149,81 @@ public class TakxPluginTest {
     }
 
     @Test
+    public void hiddenPanelSkipsRenderingUntilRefreshedWhileBackgroundReceptionContinues() throws Exception {
+        var ui = proxy(IUISpaceManager.class, (mock, method, args) -> null);
+        var plugin = new AprsClientPlugin(ui, null, null, folder.getRoot().toPath(), Clock.fixed(START, ZoneOffset.UTC));
+        plugin.start();
+        try {
+            var field = AprsClientPlugin.class.getDeclaredField("session");
+            field.setAccessible(true);
+            var session = (PluginSession) field.get(plugin);
+            session.receive(1, packet(START, ">Hidden"));
+            var panelField = AprsClientPlugin.class.getDeclaredField("panel");
+            panelField.setAccessible(true);
+            var panel = (AprsPanel) panelField.get(plugin);
+            var render = AprsClientPlugin.class.getDeclaredMethod("render");
+            render.setAccessible(true);
+            var revision = AprsPanel.class.getDeclaredField("packetRevision");
+            revision.setAccessible(true);
+            EventQueue.invokeAndWait(() -> {
+                try {
+                    assertFalse(AprsClientPlugin.presenting(panel));
+                    render.invoke(plugin);
+                    assertEquals(-1, revision.getLong(panel));
+                    assertEquals(1, session.monitor().revision());
+                    panel.refresh(session.snapshots());
+                    assertEquals(1, revision.getLong(panel));
+                } catch (ReflectiveOperationException failure) { throw new AssertionError(failure); }
+            });
+        } finally {
+            plugin.stop();
+        }
+    }
+
+    @Test
+    public void failedSecondRegistrationReleasesActionsAndFirstPanel() throws Exception {
+        var added = new AtomicInteger();
+        var removed = new AtomicInteger();
+        var ui = proxy(IUISpaceManager.class, (mock, method, args) -> {
+            if (method.getName().equals("addComponent") && added.incrementAndGet() == 2)
+                throw new IllegalStateException("simulated startup failure");
+            if (method.getName().equals("removeComponent")) removed.incrementAndGet();
+            return null;
+        });
+        var plugin = new AprsClientPlugin(ui, null, null, folder.getRoot().toPath(), Clock.fixed(START, ZoneOffset.UTC));
+        assertThrows(IllegalStateException.class, plugin::start);
+        assertEquals(1, removed.get());
+        var field = AprsClientPlugin.class.getDeclaredField("markers");
+        field.setAccessible(true);
+        for (String name : List.of("stationInfo", "stationMessage", "entityInfo")) {
+            var action = StationMarkers.class.getDeclaredField(name);
+            action.setAccessible(true);
+            assertNull(action.get(field.get(plugin)));
+        }
+        var stop = AprsClientPlugin.class.getDeclaredField("previousStop");
+        stop.setAccessible(true);
+        ((java.util.concurrent.CompletableFuture<?>) stop.get(plugin)).get(5, java.util.concurrent.TimeUnit.SECONDS);
+        plugin.start();
+        plugin.stop();
+        assertEquals(3, removed.get());
+    }
+
+    @Test
+    public void queuedCallbackCannotUpdateDisposedSession() throws Exception {
+        var session = new PluginSession(folder.getRoot().toPath(), Clock.fixed(START, ZoneOffset.UTC));
+        session.start();
+        var calls = new AtomicInteger();
+        EventQueue.invokeAndWait(() -> {
+            session.later(calls::incrementAndGet);
+            session.close();
+        });
+        EventQueue.invokeAndWait(() -> {});
+        session.stopAsync().get(5, java.util.concurrent.TimeUnit.SECONDS);
+        assertEquals(0, calls.get());
+        assertTrue(session.broadcastAction(() -> "late").isCompletedExceptionally());
+    }
+
+    @Test
     public void createsUpdatesAndRemovesTheSameTransientAprsMarker() throws Exception {
         var created = new AtomicInteger();
         var moved = new AtomicInteger();
@@ -157,6 +232,7 @@ public class TakxPluginTest {
         var lastDescription = new AtomicReference<String>();
         var active = new AtomicReference<IMapObject>();
         var activeSpec = new AtomicReference<MapObjectSpec>();
+        var failRemoval = new java.util.concurrent.atomic.AtomicBoolean();
         var menuItems = new java.util.LinkedHashMap<String, JMenuItem>();
         var messageDestination = new AtomicReference<org.takx.aprs.core.Ax25Decoder.Address>();
         var menus = proxy(IDeviceMenuSpaceManager.class, (mock, method, args) -> {
@@ -167,6 +243,7 @@ public class TakxPluginTest {
                 }
                 case "removeDevicePopupMenuComponent" -> {
                     var item = (JMenuItem) args[0];
+                    if (failRemoval.getAndSet(false)) throw new IllegalStateException("simulated menu outage");
                     assertSame(item, menuItems.remove(item.getText()));
                 }
                 default -> throw new AssertionError(method);
@@ -287,7 +364,13 @@ public class TakxPluginTest {
             assertEquals(1, moved.get());
             assertEquals(2, iconsApplied.get());
             assertTrue(lastDescription.get().contains("Still here"));
+            failRemoval.set(true);
             markers.sync(List.of());
+            assertNull(active.get());
+            assertEquals(1, menuItems.size());
+            assertEquals(0, menuItems.get("APRS Info").getActionListeners().length);
+            markers.sync(List.of());
+            assertTrue(menuItems.isEmpty());
 
             var entityStore = new EntityStore(data.resolve("entities.bin"),
                     Clock.fixed(START.plusSeconds(10), ZoneOffset.UTC));

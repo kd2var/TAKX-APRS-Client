@@ -1,10 +1,12 @@
 # TAK-X APRS Client
 
-**Development source · v0.8.2 for TAK-X CIV 5.8.0**
+**Public beta · v0.9.0 for TAK-X CIV 5.8.0**
 
-**Latest public download · v0.7.0** · [GitHub release v0.7.0](https://github.com/kd2var/TAKX-APRS-Client/releases/tag/v0.7.0)
+**Latest public beta · v0.9.0** · [GitHub release v0.9.0](https://github.com/kd2var/TAKX-APRS-Client/releases/tag/v0.9.0)
 
-The feature descriptions below apply to the development source. For v0.8.2, use the [source build instructions](#building-from-source).
+The feature descriptions below apply to v0.9.0, which supersedes the previous public release, v0.7.0.
+
+See the [public beta release notes](RELEASE-0.9.0.md) and the [0.8.3 stability changelog](RELEASE-0.8.3.md) for resource limits and remaining validation.
 
 ## Overview
 
@@ -26,7 +28,7 @@ The plugin uses its own APRS callsign and settings. It never sends ordinary TAK 
 
 ## Compatibility and Requirements
 
-- **TAK-X CIV 5.8.0.** The v0.8.2 development source was built and regression-tested on LMDE 7 with Java 17. Interactive Cinnamon notifications, TAK-X window activation, audio output and physical RF and Bluetooth operation remain to be verified for this version.
+- **TAK-X CIV 5.8.0.** Built and regression-tested on LMDE 7 with Java 17. All 185 automated tests passed. The Stations layout, settings persistence, automatic AGWPE connection and incoming APRS packets were physically verified. Additional Bluetooth, RF and notification validation remains ongoing.
 - **RF** requires a reachable AGWPE or KISS TCP service such as Direwolf, or a compatible Bluetooth KISS TNC.
 - **Bluetooth KISS** requires Linux, a Bluetooth Classic adapter, BlueZ with `bluetoothctl`, and `python3` with Linux RFCOMM socket support on the TAK-X process's PATH. The TNC must expose a Classic Bluetooth Serial Port Profile (SPP/RFCOMM) KISS stream. BLE-only devices are unsupported.
 - **Linux desktop alerts** require a graphical session with a FreeDesktop notification service and the optional `notify-send` utility. Desktop alerts are Linux-only.
@@ -34,7 +36,7 @@ The plugin uses its own APRS callsign and settings. It never sends ordinary TAK 
 
 ## Download and Installation
 
-1. For the public release, download `plugin.aprsclient-0.7.0.jar` from GitHub Releases. For development testing, build the v0.8.2 plugin JAR from source. Use the matching `iconset_aprs.zip` if you want APRS symbols in Point Dropper. Verify a download against its published checksum when one is provided. [v0.7.0 release assets](https://github.com/kd2var/TAKX-APRS-Client/releases/tag/v0.7.0)
+1. Download `plugin.aprsclient-0.9.0.jar` from [GitHub Releases](https://github.com/kd2var/TAKX-APRS-Client/releases/tag/v0.9.0). Use the matching `iconset_aprs.zip` if you want APRS symbols in Point Dropper. Verify downloads against their published checksums when provided.
 2. Close TAK-X completely. If upgrading, back up the APRS Client data directory (default `~/.takx-aprs-client`) and move existing APRS Client JARs out of the active TAK-X `plugins/` directory.
 3. Copy the new JAR into that directory. Keep only one APRS Client JAR there.
 4. Restart TAK-X and open the **APRS Client** dock. Check **App Info** for the version you installed.
@@ -184,7 +186,7 @@ export PATH="$JAVA_HOME/bin:$PATH"
 ./gradlew --no-daemon clean build -PtakxHome=/opt/TAKX
 ```
 
-The deployable JAR is `takx-plugin/build-0.8.2/libs/plugin.aprsclient-0.8.2.jar`. The icon ZIP is `takx-plugin/build-0.8.2/distributions/iconset_aprs.zip`. Use the plugin JAR for manual installation. The separate core library is for development and can be built without the TAK-X SDK using `./gradlew :build` with JDK 17.
+The deployable JAR is `takx-plugin/build-0.9.0/libs/plugin.aprsclient-0.9.0.jar`. The icon ZIP is `takx-plugin/build-0.9.0/distributions/iconset_aprs.zip`. Use the plugin JAR for manual installation. The separate core library is for development and can be built without the TAK-X SDK using `./gradlew :build` with JDK 17.
 
 ## License and Credits
 

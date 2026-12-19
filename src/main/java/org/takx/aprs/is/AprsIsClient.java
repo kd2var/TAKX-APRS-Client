@@ -47,6 +47,7 @@ public final class AprsIsClient implements AutoCloseable {
     private volatile State state = new State("Disconnected", false, 0, 0, null);
     private Socket socket;
     private Thread worker;
+    public synchronized Thread readerThread() { return worker; }
     private long sequence;
     private boolean closed;
 

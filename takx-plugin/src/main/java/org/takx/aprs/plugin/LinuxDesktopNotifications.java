@@ -47,7 +47,14 @@ final class LinuxDesktopNotifications implements AutoCloseable {
         var builder = new ProcessBuilder(arguments);
         builder.environment().put("LC_ALL", "C.UTF-8");
         builder.environment().remove("G_MESSAGES_DEBUG");
-        return builder.start();
+        var process = builder.start();
+        try {
+            process.getOutputStream().close();
+            return process;
+        } catch (IOException failure) {
+            release(process);
+            throw failure;
+        }
     }
 
     LinuxDesktopNotifications(String os, boolean headless, Launcher launcher) {
@@ -115,7 +122,7 @@ final class LinuxDesktopNotifications implements AutoCloseable {
             return help.waitFor(2, TimeUnit.SECONDS) && help.exitValue() == 0
                     && new String(output.readNBytes(8192), StandardCharsets.UTF_8).contains("--action");
         } finally {
-            if (help.isAlive()) help.destroyForcibly();
+            release(help);
         }
     }
 
@@ -125,7 +132,7 @@ final class LinuxDesktopNotifications implements AutoCloseable {
         try (var output = process.getInputStream(); var errors = process.getErrorStream()) {
             if (process.isAlive()) {
                 boolean reportedError = errors.available() > 0;
-                process.destroyForcibly();
+                release(process);
                 if (pending.actions() && !reportedError) request.feedback().accept("Desktop notification action window expired.");
                 else failed(request, "Desktop notification service did not respond.");
             } else if (process.exitValue() != 0) {
@@ -173,12 +180,30 @@ final class LinuxDesktopNotifications implements AutoCloseable {
         return command;
     }
 
+    private static void release(Process process) {
+        if (process.isAlive()) process.destroyForcibly();
+        try (var out = process.getOutputStream(); var in = process.getInputStream();
+             var error = process.getErrorStream()) {
+            if (!process.waitFor(250, TimeUnit.MILLISECONDS))
+                System.getLogger(LinuxDesktopNotifications.class.getName()).log(
+                        System.Logger.Level.WARNING, "Desktop helper did not terminate");
+        } catch (IOException ignored) {
+            // Child may already have closed its pipes.
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    boolean awaitStop(long deadline) throws InterruptedException {
+        return PluginSession.await("desktop notifications", worker, deadline);
+    }
+
     @Override public synchronized void close() {
         if (closed) return;
         closed = true;
         queue.clear();
         if (started) worker.execute(() -> {
-            for (var pending : active) pending.process().destroyForcibly();
+            for (var pending : active) release(pending.process());
             active.clear();
         });
         worker.shutdown();

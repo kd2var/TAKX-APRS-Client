@@ -27,7 +27,7 @@ import jakarta.inject.Inject;
 
 @AppPlugin(
     spec = @PluginSpecification(
-        family = "org.takx.aprs", type = "AprsClient", version = "0.8.2",
+        family = "org.takx.aprs", type = "AprsClient", version = "0.9.0",
         iconPath = "aprs/table0/symbol_29.png", minimumSupportedVersion = SupportedPlatformVersion.V5_8
     ),
     descriptor = @PluginDescriptor(name = "APRS Client", description = "APRS client for TAK-X providing station tracking, two-way messaging, position beaconing, object management, and raw packet monitoring.")
@@ -40,8 +40,12 @@ public class AprsClientPlugin extends AAppPlugin {
     private final AprsIcons icons = new AprsIcons();
     private final Path data;
     private final Clock clock;
-    // All lifecycle and rendering fields are confined to the Swing event thread.
-    private PluginSession session;
+    // Only the session identity crosses threads to initiate cancellation before EDT cleanup.
+    private final java.util.concurrent.atomic.AtomicLong stopGeneration = new java.util.concurrent.atomic.AtomicLong();
+    private volatile PluginSession session;
+    private static final System.Logger LOG = System.getLogger(AprsClientPlugin.class.getName());
+    private java.util.concurrent.CompletableFuture<Void> previousStop =
+            java.util.concurrent.CompletableFuture.completedFuture(null);
     private AprsPanel panel;
     private AprsMessagesPanel messagesPanel;
     private Timer refresh;
@@ -75,13 +79,24 @@ public class AprsClientPlugin extends AAppPlugin {
 
     @Override
     public void start() throws Exception {
+        long generation = stopGeneration.get();
+        var opened = new java.util.concurrent.atomic.AtomicReference<PluginSession>();
         onDesktop(() -> {
+            if (stopGeneration.get() != generation) return;
             if (session != null) {
+                if (!session.active()) throw new IllegalStateException("APRS shutdown in progress");
                 return;
             }
+            if (!previousStop.isDone() || previousStop.isCompletedExceptionally())
+                throw new IllegalStateException("Previous APRS shutdown incomplete");
             session = new PluginSession(data, clock);
+            opened.set(session);
             try {
                 session.start();
+                if (stopGeneration.get() != generation || !session.active()) {
+                    stopOnDesktop();
+                    return;
+                }
                 panel = new AprsPanel(session, icons, markers::center, markers::distanceMiles, this::currentPosition);
                 AprsPanel current = panel;
                 panel.setEntityCenterAction(markers::center);
@@ -135,19 +150,46 @@ public class AprsClientPlugin extends AAppPlugin {
                 }
                 throw failure;
             }
+        }, () -> {
+            if (session != null && session == opened.get()) stopOnDesktop();
         });
     }
 
+    private List<org.takx.aprs.station.StationRepository.Station> mappedStations;
+    private List<EntityStore.Entity> mappedEntities;
+    private StationSettings mappedSettings;
+    private long lastSync;
+
+    static boolean presenting(javax.swing.JComponent component) {
+        if (!component.isShowing()) return false;
+        var window = javax.swing.SwingUtilities.getWindowAncestor(component);
+        return !(window instanceof java.awt.Frame frame)
+                || (frame.getExtendedState() & java.awt.Frame.ICONIFIED) == 0;
+    }
+
     private void render() {
+        if (session == null || !session.active()) return;
         var stations = session.snapshots();
         var own = currentPosition();
         session.internetTick(own);
         session.beaconTick(own);
-        var entities = session.entities();
-        markers.sync(session.stationSettings().onMap(stations), session.mapEntities());
-        panel.refreshEntities(entities);
-        panel.refresh(stations, own);
-        messagesPanel.refresh();
+        var entities = session.mapEntities();
+        var settings = session.stationSettings();
+        long now = System.nanoTime();
+        // Periodically recheck ownership even when the host alone removed a marker.
+        if (stations != mappedStations || entities != mappedEntities || settings != mappedSettings
+                || now - lastSync >= java.util.concurrent.TimeUnit.SECONDS.toNanos(5)) {
+            markers.sync(settings.onMap(stations), entities);
+            mappedStations = stations;
+            mappedEntities = entities;
+            mappedSettings = settings;
+            lastSync = now;
+        }
+        if (presenting(panel)) {
+            panel.refreshEntities(session.entities());
+            panel.refresh(stations, own);
+        }
+        if (presenting(messagesPanel)) messagesPanel.refresh();
         if (nativeNotifications != null) {
             session.notifications.showPending(alert -> nativeNotifications.show(
                     new Notification(alert.preview(), Notification.Type.Info, false)));
@@ -170,8 +212,9 @@ public class AprsClientPlugin extends AAppPlugin {
     }
 
     private void openMessage(Address address) {
+        var owner = session;
         Runnable show = () -> {
-            if (messagesPanel != null) {
+            if (owner != null && owner.active() && owner == session && messagesPanel != null) {
                 messagesPanel.openConversation(address);
                 ui.showComponent(messagesPanel);
             }
@@ -205,7 +248,12 @@ public class AprsClientPlugin extends AAppPlugin {
                     createObject(panel, selected);
                 }
             });
-            menu.addDevicePopupMenuComponent(item);
+            try {
+                menu.addDevicePopupMenuComponent(item);
+            } catch (RuntimeException failure) {
+                for (var listener : item.getActionListeners()) item.removeActionListener(listener);
+                throw failure;
+            }
             publishMenu = menu;
             publishItem = item;
             publishPoint = selected;
@@ -214,7 +262,8 @@ public class AprsClientPlugin extends AAppPlugin {
 
     private void clearPublishMenu() {
         if (publishMenu != null) {
-            publishMenu.removeDevicePopupMenuComponent(publishItem);
+            for (var listener : publishItem.getActionListeners()) publishItem.removeActionListener(listener);
+            cleanup(() -> publishMenu.removeDevicePopupMenuComponent(publishItem));
             publishMenu = null;
             publishItem = null;
         }
@@ -298,7 +347,13 @@ public class AprsClientPlugin extends AAppPlugin {
 
     @Override
     public void stop() throws Exception {
-        onDesktop(this::stopOnDesktop);
+        stopGeneration.incrementAndGet();
+        var retiring = session;
+        if (retiring != null) retiring.stopAsync();
+        onDesktop(() -> {
+            if (session == retiring) stopOnDesktop();
+        }, null);
+        if (retiring != null) retiring.close();
     }
 
     @Override
@@ -311,34 +366,46 @@ public class AprsClientPlugin extends AAppPlugin {
             refresh.stop();
             refresh = null;
         }
-        try {
-            if (session != null) {
-                session.close();
-                session = null;
-            }
-        } finally {
-            clearPublishMenu();
-            markers.sync(List.of());
-            if (messagesPanel != null) {
-                var previous = messagesPanel;
-                messagesPanel = null;
-                if (messagesPanelRegistered) {
-                    messagesPanelRegistered = false;
-                    ui.removeComponent(previous);
-                }
-            }
-            if (panel != null) {
-                var previous = panel;
-                panel = null;
-                if (panelRegistered) {
-                    panelRegistered = false;
-                    ui.removeComponent(previous);
-                }
-            }
+        if (session != null) {
+            previousStop = session.stopAsync();
+            session = null;
+        }
+        mappedStations = null;
+        mappedEntities = null;
+        mappedSettings = null;
+        markers.clearActions();
+        clearPublishMenu();
+        cleanup(() -> markers.sync(List.of()));
+        // One final retry for a transient host failure, with no queued work after stop.
+        cleanup(() -> markers.sync(List.of()));
+        var oldMessages = messagesPanel;
+        messagesPanel = null;
+        if (messagesPanelRegistered) {
+            messagesPanelRegistered = false;
+            cleanup(() -> ui.removeComponent(oldMessages));
+        }
+        var oldPanel = panel;
+        panel = null;
+        if (oldPanel != null) cleanup(oldPanel::dispose);
+        if (panelRegistered) {
+            panelRegistered = false;
+            cleanup(() -> ui.removeComponent(oldPanel));
         }
     }
 
-    private static void onDesktop(Runnable action) throws Exception {
+    private static void cleanup(Runnable operation) {
+        try {
+            operation.run();
+        } catch (RuntimeException failure) {
+            LOG.log(System.Logger.Level.WARNING, "APRS desktop cleanup failed", failure);
+        }
+    }
+
+    private static void onDesktop(Runnable action, Runnable rollback) throws Exception {
+        onDesktop(action, rollback, 5000);
+    }
+
+    static void onDesktop(Runnable action, Runnable rollback, long timeoutMillis) throws Exception {
         if (EventQueue.isDispatchThread()) {
             action.run();
             return;
@@ -346,8 +413,19 @@ public class AprsClientPlugin extends AAppPlugin {
         var task = new FutureTask<Void>(action, null);
         EventQueue.invokeLater(task);
         try {
-            task.get();
+            task.get(timeoutMillis, java.util.concurrent.TimeUnit.MILLISECONDS);
+        } catch (java.util.concurrent.TimeoutException timeout) {
+            if (rollback != null) {
+                task.cancel(false);
+                EventQueue.invokeLater(rollback);
+            }
+            LOG.log(System.Logger.Level.WARNING, "APRS desktop lifecycle timed out", timeout);
+            throw timeout;
         } catch (InterruptedException failure) {
+            if (rollback != null) {
+                task.cancel(false);
+                EventQueue.invokeLater(rollback);
+            }
             Thread.currentThread().interrupt();
             throw failure;
         } catch (ExecutionException failure) {

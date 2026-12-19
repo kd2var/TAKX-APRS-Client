@@ -23,6 +23,7 @@ public final class AgwpeTransport implements RfTransport {
     @Override public String lastError() { return client.lastError(); }
     @Override public int transmitPort() { return 0; }
     @Override public void connect() { client.connect(); }
+    @Override public Thread readerThread() { return client.readerThread(); }
     @Override public void close() { client.close(); }
 
     @Override public boolean sendRawFrame(byte[] ax25, BooleanSupplier maySubmit) throws IOException {

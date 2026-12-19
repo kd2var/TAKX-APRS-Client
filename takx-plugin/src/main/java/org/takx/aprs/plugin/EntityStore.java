@@ -42,6 +42,9 @@ final class EntityStore {
     private final Clock clock;
     private final Path file;
     private final java.util.function.Predicate<PacketEvent> isLocalPublication;
+    private long revision;
+    long revision() { expire(); return revision; }
+
     private final LinkedHashMap<Key, Entity> entries = new LinkedHashMap<>();
     private boolean dirty;
     private boolean writable = true;
@@ -62,10 +65,12 @@ final class EntityStore {
     }
 
     void forgetObject(Address source, String name) {
+        revision++;
         dirty |= entries.remove(new Key(AprsDecoder.Kind.OBJECT, name, source)) != null;
         var shared = new Key(AprsDecoder.Kind.OBJECT, name, null);
         var entry = entries.get(shared);
         if (entry != null && source.equals(entry.source())) {
+            revision++;
             entries.remove(shared);
             dirty = true;
         }
@@ -89,6 +94,7 @@ final class EntityStore {
             var shared = new Key(key.kind(), key.name(), null);
             var existing = entries.get(shared);
             if (existing != null && existing.source().equals(key.localOwner())) {
+                revision++;
                 entries.remove(shared);
                 dirty = true;
             }
@@ -105,6 +111,7 @@ final class EntityStore {
                 return;
             }
         }
+        revision++;
         entries.put(key, new Entity(key, packet));
         dirty = true;
     }
@@ -125,7 +132,10 @@ final class EntityStore {
 
     private void expire() {
         Instant cutoff = cutoff();
-        dirty |= entries.values().removeIf(entity -> entity.packet().receivedAt().isBefore(cutoff));
+        if (entries.values().removeIf(entity -> entity.packet().receivedAt().isBefore(cutoff))) {
+            revision++;
+            dirty = true;
+        }
     }
 
     void restore() throws IOException {
@@ -164,21 +174,38 @@ final class EntityStore {
             writable = false;
             throw new IOException("Invalid APRS entity snapshot", invalid);
         }
+        revision++;
         entries.putAll(restored);
         expire();
     }
 
-    void persist() throws IOException {
+    record PendingSave(long revision, List<Entity> rows) {}
+
+    PendingSave pendingSave() {
         expire();
-        if (!dirty || !writable) {
-            return;
+        return dirty && writable ? new PendingSave(revision, List.copyOf(entries.values())) : null;
+    }
+
+    void saved(PendingSave save) {
+        if (revision == save.revision()) dirty = false;
+    }
+
+    void persist() throws IOException {
+        var pending = pendingSave();
+        if (pending != null) {
+            write(pending);
+            saved(pending);
         }
+    }
+
+    void write(PendingSave pending) throws IOException {
+        var rows = pending.rows();
         AtomicFile.write(file, output -> {
             var out = new DataOutputStream(new BufferedOutputStream(output));
-            boolean hasInternet = entries.values().stream().anyMatch(entity -> entity.packet().radioPort() == -1);
+            boolean hasInternet = rows.stream().anyMatch(entity -> entity.packet().radioPort() == -1);
             out.writeInt(hasInternet ? FORMAT : LEGACY_FORMAT);
-            out.writeInt(entries.size());
-            for (Entity entity : entries.values()) {
+            out.writeInt(rows.size());
+            for (Entity entity : rows) {
                 var packet = entity.packet();
                 var frame = packet.rawAx25();
                 out.writeLong(packet.receivedAt().getEpochSecond());
@@ -192,6 +219,5 @@ final class EntityStore {
             }
             out.flush();
         });
-        dirty = false;
     }
 }

@@ -24,6 +24,19 @@ final class AprsIcons {
     private record Key(int table, char code, Character overlay) {}
     private final Map<Key, BufferedImage> images = new HashMap<>();
 
+    // Both caches share the normalized, finite image key space.
+    private final Map<BufferedImage, javax.swing.ImageIcon> full = new java.util.IdentityHashMap<>();
+    private final Map<BufferedImage, javax.swing.ImageIcon> small = new java.util.IdentityHashMap<>();
+
+    javax.swing.ImageIcon icon(Symbol symbol) {
+        return full.computeIfAbsent(image(symbol), javax.swing.ImageIcon::new);
+    }
+
+    javax.swing.ImageIcon smallIcon(Symbol symbol) {
+        return small.computeIfAbsent(image(symbol), source -> new javax.swing.ImageIcon(
+                source.getScaledInstance(24, 24, java.awt.Image.SCALE_SMOOTH)));
+    }
+
     static URL pluginIcon() {
         return Objects.requireNonNull(AprsIcons.class.getResource("/aprs/table0/symbol_29.png"));
     }

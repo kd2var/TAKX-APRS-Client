@@ -44,7 +44,7 @@ final class GroupMessagesPanel extends JPanel {
             String group = selected();
             if (configured(group) && JOptionPane.showConfirmDialog(this, "Remove " + group + " from configured groups?",
                     "Remove Group", JOptionPane.YES_NO_OPTION) == JOptionPane.YES_OPTION) {
-                BroadcastUi.report(session.groupSettings(group, null, false), status, this::refresh);
+                BroadcastUi.report(session, session.groupSettings(group, null, false), status, this::refresh);
             }
         });
         add(controls, BorderLayout.NORTH);
@@ -160,11 +160,11 @@ final class GroupMessagesPanel extends JPanel {
         sending = true;
         send.setEnabled(false);
         var operation = session.sendGroup(group, body);
-        BroadcastUi.report(operation, status, () -> {
+        BroadcastUi.report(session, operation, status, () -> {
             if (draft.getText().equals(body)) draft.setText("");
             refresh();
         });
-        operation.whenComplete((result, failure) -> java.awt.EventQueue.invokeLater(() -> {
+        operation.whenComplete((result, failure) -> session.later(() -> {
             sending = false;
             render();
         }));
@@ -183,7 +183,7 @@ final class GroupMessagesPanel extends JPanel {
                 JOptionPane.OK_CANCEL_OPTION) == JOptionPane.OK_OPTION) {
             try {
                 String next = BroadcastStore.group(name.getText());
-                BroadcastUi.report(session.groupSettings(previous, next, enabled.isSelected()), status, () -> {
+                BroadcastUi.report(session, session.groupSettings(previous, next, enabled.isSelected()), status, () -> {
                     refresh();
                     groups.setSelectedItem(next);
                 });

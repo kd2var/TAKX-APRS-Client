@@ -36,7 +36,9 @@ public abstract class KissStreamClient implements RfTransport {
     private volatile Status status = Status.DISCONNECTED;
     private volatile String error = "";
     private Thread worker;
+    public synchronized Thread readerThread() { return worker; }
     private Channel channel;
+    private final Object writes = new Object();
     private long session;
 
     protected KissStreamClient(String protocol, int radioPort, Duration retryDelay, boolean reconnect,
@@ -90,7 +92,11 @@ public abstract class KissStreamClient implements RfTransport {
             }
             active = channel;
         }
-        synchronized (active) {
+        // Cancellation must never need the lock held by a blocked writer.
+        synchronized (writes) {
+            synchronized (this) {
+                if (active != channel || status != Status.CONNECTED) return false;
+            }
             if (!maySubmit.getAsBoolean()) {
                 return false;
             }

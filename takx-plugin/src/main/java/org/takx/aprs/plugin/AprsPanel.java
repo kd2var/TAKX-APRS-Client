@@ -44,6 +44,9 @@ final class AprsPanel extends JPanel {
     private static final long serialVersionUID = 1L;
     private final PluginSession session;
     private final AprsIcons icons;
+    private BluetoothConnectionPanel bluetooth;
+
+    void dispose() { bluetooth.dispose(); }
     private final JPanel header = new JPanel(new GridLayout(0, 1));
     private final JLabel status = new JLabel();
     private final JLabel notice = new JLabel();
@@ -51,6 +54,9 @@ final class AprsPanel extends JPanel {
     private final JCheckBox autoScroll = new JCheckBox("Auto-scroll", true);
     private final JTextArea detail = new JTextArea(6, 40);
     private List<PacketEvent> packets = List.of();
+    private List<Station> rowSource;
+    private Coordinates rowPosition;
+    private StationSettings rowSettings;
     private List<StationSettings.Row> stations = List.of();
     private StationSettings.Units displayUnits = StationSettings.Units.MILES;
     private final JLabel distanceStatus = new JLabel();
@@ -136,6 +142,10 @@ final class AprsPanel extends JPanel {
         tabs.addTab("Connection Settings", connectionPanel());
         add(tabs);
         stationTable.setRowHeight(28);
+        int[] widths = {65, 105, 90, 210, 210, 160};
+        for (int column = 0; column < widths.length; column++) {
+            stationTable.getColumnModel().getColumn(column).setPreferredWidth(widths[column]);
+        }
     }
 
     boolean openBulletin(AprsNotifications.Alert alert) {
@@ -219,8 +229,18 @@ final class AprsPanel extends JPanel {
         refreshPublicationDetails();
     }
 
+    private PublishedObjects.Publication detailPublication;
+    private ObjectSettings detailSettings;
+    private java.time.Instant detailDue;
+
     private void refreshPublicationDetails() {
         var selected = publishedList.getSelectedValue();
+        var settings = session.objectSettings();
+        var due = selected == null ? null : session.nextObjectTransmission(selected);
+        if (selected == detailPublication && settings == detailSettings && Objects.equals(due, detailDue)) return;
+        detailPublication = selected;
+        detailSettings = settings;
+        detailDue = due;
         String next = selected == null ? "" : ObjectEditor.details(session, selected);
         if (!publishedDetails.getText().equals(next)) {
             publishedDetails.setText(next);
@@ -391,7 +411,7 @@ final class AprsPanel extends JPanel {
         kiss.fields.add(new JLabel("Connect timeout (milliseconds)"));
         kiss.fields.add(timeout);
 
-        var bluetooth = new BluetoothConnectionPanel(session.bluetoothSettings());
+        bluetooth = new BluetoothConnectionPanel(session.bluetoothSettings());
         var layout = new CardLayout();
         var forms = new JPanel(layout);
         forms.add(agwpe.fields, RfSettings.Mode.AGWPE.name());
@@ -532,6 +552,11 @@ final class AprsPanel extends JPanel {
         return panel;
     }
 
+    static void clipboardUnavailable(JTextArea detail) {
+        String error = "\nClipboard unavailable.";
+        if (!detail.getText().endsWith(error)) detail.append(error);
+    }
+
     private void copy(boolean hex) {
         PacketEvent packet = selectedPacket();
         if (packet != null) {
@@ -539,7 +564,7 @@ final class AprsPanel extends JPanel {
                 Toolkit.getDefaultToolkit().getSystemClipboard().setContents(
                         new StringSelection(hex ? packet.rawHex() : PacketMonitor.raw(packet)), null);
             } catch (IllegalStateException | java.awt.HeadlessException failure) {
-                detail.append("\nClipboard unavailable.");
+                clipboardUnavailable(detail);
             }
         }
     }
@@ -557,7 +582,7 @@ final class AprsPanel extends JPanel {
         bulletins.refresh();
         updateTabTitle(bulletins, AprsNotifications.label("Bulletins", session.unreadBulletins()));
         updateTabTitle(messagesPage, AprsNotifications.label("Messages", session.unreadMessages()));
-        status.setText("APRS Client 0.8.2 · " + session.transportName() + " · " + session.status());
+        status.setText("APRS Client 0.9.0 · " + session.transportName() + " · " + session.status());
         beaconStatus.setText("Beacon: " + session.beaconState().message());
         beaconPanel.refresh(own);
         internetPanel.refresh();
@@ -575,6 +600,10 @@ final class AprsPanel extends JPanel {
         distanceStatus.setText(own != null ? "" : display.sort() == StationSettings.Sort.DISTANCE
                 ? "TAK-X position unavailable. Showing stations by last heard."
                 : "TAK-X position unavailable. Distances cannot be calculated.");
+        if (rowSource == next && display.equals(rowSettings) && Objects.equals(rowPosition, own)) return;
+        rowSource = next;
+        rowSettings = display;
+        rowPosition = own;
         List<StationSettings.Row> rows = display.rows(next, own);
         int selectedRow = stationTable.getSelectedRow();
         Address selected = selectedRow >= 0 && selectedRow < stations.size()
@@ -622,8 +651,9 @@ final class AprsPanel extends JPanel {
     private void refreshPackets() {
         PacketEvent selected = selectedPacket();
         packetRevision = session.monitor().revision();
+        String query = filter.getText();
         packets = session.monitor().snapshot().stream()
-                .filter(packet -> session.monitor().matchesObserved(packet, filter.getText())).toList();
+                .filter(packet -> session.monitor().matchesObserved(packet, query)).toList();
         packetModel.fireTableDataChanged();
         int row = selected == null ? -1 : packets.indexOf(selected);
         if (row >= 0) {
@@ -687,8 +717,7 @@ final class AprsPanel extends JPanel {
             var entry = stations.get(row);
             Station station = entry.station();
             return switch (column) {
-                case 0 -> station.position() == null ? null : new ImageIcon(icons.image(station.position().symbol())
-                        .getScaledInstance(24, 24, java.awt.Image.SCALE_SMOOTH));
+                case 0 -> station.position() == null ? null : icons.smallIcon(station.position().symbol());
                 case 1 -> station.address() + (station.stale() ? " (stale)" : "");
                 case 2 -> entry.distance() == null ? "—" : distanceText(entry.distance()) + " " + displayUnits;
                 case 3 -> LocalTimeDisplay.format(station.lastHeard());

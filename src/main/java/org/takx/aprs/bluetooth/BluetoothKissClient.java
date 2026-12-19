@@ -47,7 +47,7 @@ public final class BluetoothKissClient extends KissStreamClient {
     private static final class ProcessChannel implements Channel {
         private final Config config;
         private volatile Process process;
-        private boolean closed;
+        private volatile boolean closed;
 
         ProcessChannel(Config config) { this.config = config; }
 
@@ -75,7 +75,7 @@ public final class BluetoothKissClient extends KissStreamClient {
             throw new SocketTimeoutException("Bluetooth RFCOMM connection timed out");
         }
 
-        private synchronized Process start(Config value) throws IOException {
+        private Process start(Config value) throws IOException {
             if (closed) {
                 throw new IOException("Bluetooth connection canceled");
             }
@@ -87,10 +87,14 @@ public final class BluetoothKissClient extends KissStreamClient {
                 try {
                     process = new ProcessBuilder("python3", "-I", "-c", script, value.address(),
                             Integer.toString(value.channel()), Integer.toString(value.connectTimeoutMillis())).start();
-                    return process;
                 } catch (IOException failure) {
                     throw new IOException("Could not start the Linux Bluetooth helper. Check that python3 is installed.", failure);
                 }
+                if (closed) {
+                    close();
+                    throw new IOException("Bluetooth connection canceled");
+                }
+                return process;
             }
         }
 
@@ -109,10 +113,32 @@ public final class BluetoothKissClient extends KissStreamClient {
 
         @Override public OutputStream output() { return process.getOutputStream(); }
 
-        @Override public synchronized void close() {
+        @Override public void close() {
             closed = true;
-            if (process != null) {
-                process.destroyForcibly();
+            Process child = process;
+            if (child == null) return;
+            // Process.destroy() can itself wait for a blocked stdin stream lock.
+            // Signal the owned helper first, then close pipes only after exit.
+            var handle = child.toHandle();
+            boolean interrupted = Thread.interrupted();
+            try {
+                if (child.isAlive()) handle.destroy();
+                if (!child.waitFor(100, TimeUnit.MILLISECONDS)) {
+                    handle.destroyForcibly();
+                    if (!child.waitFor(500, TimeUnit.MILLISECONDS)) {
+                        System.getLogger(PROTOCOL).log(System.Logger.Level.WARNING, "RFCOMM helper did not exit");
+                    }
+                }
+            } catch (InterruptedException stop) {
+                interrupted = true;
+                handle.destroyForcibly();
+            } finally {
+                if (!child.isAlive()) {
+                    try (var in = child.getInputStream(); var err = child.getErrorStream();
+                         var out = child.getOutputStream()) { /* release pipes */ }
+                    catch (IOException ignored) { /* peer already closed */ }
+                }
+                if (interrupted) Thread.currentThread().interrupt();
             }
         }
 

@@ -4,7 +4,6 @@ import java.awt.BorderLayout;
 import java.util.List;
 import javax.swing.DefaultListCellRenderer;
 import javax.swing.DefaultListModel;
-import javax.swing.ImageIcon;
 import javax.swing.JLabel;
 import javax.swing.JList;
 import javax.swing.JPanel;
@@ -36,7 +35,7 @@ final class EntityPanel extends JPanel {
                 label.putClientProperty("html.disable", Boolean.TRUE);
                 label.setText(entity.key().name() + " · " + entity.source() + (entity.alive() ? "" : " · killed") + (session.staleEntity(entity) ? " · stale" : "")
                         + " · " + LocalTimeDisplay.format(entity.packet().receivedAt()));
-                label.setIcon(new ImageIcon(icons.image(entity.report().position().symbol())));
+                label.setIcon(icons.icon(entity.report().position().symbol()));
                 return label;
             }
         });

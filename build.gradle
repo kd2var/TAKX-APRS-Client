@@ -2,7 +2,7 @@ plugins {
     id 'java-library'
 }
 
-version = '0.8.2'
+version = '0.9.0'
 
 layout.buildDirectory.set(layout.projectDirectory.dir("build-${version}"))
 

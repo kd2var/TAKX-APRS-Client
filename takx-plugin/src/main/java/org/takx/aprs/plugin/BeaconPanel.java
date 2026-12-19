@@ -7,7 +7,6 @@ import java.io.IOException;
 import java.util.function.Supplier;
 import javax.swing.BorderFactory;
 import javax.swing.DefaultListCellRenderer;
-import javax.swing.ImageIcon;
 import javax.swing.JButton;
 import javax.swing.JCheckBox;
 import javax.swing.JComboBox;
@@ -78,7 +77,7 @@ final class BeaconPanel extends JPanel {
                 if (value instanceof Character code) {
                     char base = baseTable();
                     label.setText(Character.toString(code));
-                    label.setIcon(new ImageIcon(icons.image(new Symbol(base, code, null, base))));
+                    label.setIcon(icons.icon(new Symbol(base, code, null, base)));
                 }
                 return label;
             }
@@ -153,8 +152,8 @@ final class BeaconPanel extends JPanel {
         char base = baseTable();
         Character glyph = selectedOverlay();
         overlay.setEnabled(base == '\\');
-        preview.setIcon(new ImageIcon(icons.image(new Symbol(base, (Character) symbol.getSelectedItem(),
-                glyph, glyph == null ? base : glyph))));
+        preview.setIcon(icons.icon(new Symbol(base, (Character) symbol.getSelectedItem(),
+                glyph, glyph == null ? base : glyph)));
         symbol.repaint();
     }
 

@@ -50,6 +50,17 @@ final class AprsSymbolPicker extends JPanel {
         refresh();
     }
 
+    // Picker artwork is fixed, including the two reserved cells in each table.
+    private static final ImageIcon[][] TILES = new ImageIcon[2][96];
+
+    static synchronized ImageIcon tileIcon(int table, int index) {
+        if (TILES[table][index] == null) {
+            TILES[table][index] = new ImageIcon(new ImageIcon(AprsIcons.original(table, index)).getImage()
+                    .getScaledInstance(36, 36, java.awt.Image.SCALE_SMOOTH));
+        }
+        return TILES[table][index];
+    }
+
     private JScrollPane table(int table, Symbol initial) {
         char tableId = table == 0 ? '/' : '\\';
         var grid = new JPanel(new GridLayout(0, 6, 3, 3));
@@ -57,8 +68,7 @@ final class AprsSymbolPicker extends JPanel {
             char code = (char) ('!' + index);
             boolean valid = code <= '~';
             var tile = new JToggleButton(valid ? Character.toString(code) : "Reserved",
-                    new ImageIcon(new ImageIcon(AprsIcons.original(table, index)).getImage()
-                            .getScaledInstance(36, 36, java.awt.Image.SCALE_SMOOTH)));
+                    tileIcon(table, index));
             tile.setMargin(new java.awt.Insets(3, 3, 3, 3));
             tile.setHorizontalTextPosition(SwingConstants.CENTER);
             tile.setVerticalTextPosition(SwingConstants.BOTTOM);
@@ -98,7 +108,7 @@ final class AprsSymbolPicker extends JPanel {
         overlay.setEnabled(base != null && base.table() == '\\');
         if (base != null) {
             var selected = symbol();
-            preview.setIcon(new ImageIcon(icons.image(selected)));
+            preview.setIcon(icons.icon(selected));
             preview.setText("Selected APRS symbol " + selected.wireTable() + selected.code());
         }
     }

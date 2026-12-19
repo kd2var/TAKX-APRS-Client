@@ -10,7 +10,6 @@ import java.util.function.Function;
 import java.util.function.Consumer;
 import java.util.function.Predicate;
 import java.util.stream.Collectors;
-import javax.swing.ImageIcon;
 import javax.swing.JButton;
 import javax.swing.JLabel;
 import javax.swing.JPanel;
@@ -92,7 +91,7 @@ final class StationInfoPanel extends JPanel {
         Station station = session.findStation(selected);
         boolean positioned = station != null && station.position() != null;
         centerButton.setEnabled(positioned);
-        heading.setIcon(positioned ? new ImageIcon(icons.image(station.position().symbol())) : null);
+        heading.setIcon(positioned ? icons.icon(station.position().symbol()) : null);
         String text = station == null ? "This station is no longer in the retained station list."
                 : format(station, session.now(), distance.apply(station), session.stationSettings().units());
         if (!text.equals(details.getText())) {

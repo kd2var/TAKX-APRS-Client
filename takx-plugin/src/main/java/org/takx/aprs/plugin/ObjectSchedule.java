@@ -31,10 +31,10 @@ final class ObjectSchedule {
         }
         connection = connectedSession;
         for (var publication : publications) {
-            if (publication.active() && publication.automatic()) {
+            if (publication.active() && publication.automatic() && !due.containsKey(publication.packet().name())) {
                 var interval = publication.intervalMinutes() == null ? settings.interval()
                         : java.time.Duration.ofMinutes(publication.intervalMinutes());
-                due.putIfAbsent(publication.packet().name(), new Slot(now.plus(interval), interval));
+                due.put(publication.packet().name(), new Slot(now.plus(interval), interval));
             }
         }
     }

@@ -134,6 +134,52 @@ public class BluetoothKissClientTest {
         }
     }
 
+    @Test(timeout = 10000)
+    public void closeCanCancelWriterWithoutTakingItsSerializationLock() throws Exception {
+        for (int cycle = 0; cycle < 8; cycle++) {
+            var entered = new CountDownLatch(1);
+            var released = new CountDownLatch(1);
+            var channel = new Channel() {
+                final PipedInputStream input = new PipedInputStream();
+                final PipedOutputStream remote = new PipedOutputStream(input);
+                public void connect() {}
+                public InputStream input() { return input; }
+                public java.io.OutputStream output() {
+                    return new java.io.OutputStream() {
+                        public void write(int b) throws IOException {
+                            entered.countDown();
+                            try {
+                                if (!released.await(2, TimeUnit.SECONDS)) throw new AssertionError("writer not canceled");
+                            } catch (InterruptedException e) { throw new IOException(e); }
+                            throw new IOException("closed");
+                        }
+                    };
+                }
+                public synchronized void close() throws IOException {
+                    released.countDown();
+                    remote.close();
+                }
+            };
+            var client = new BluetoothKissClient(CONFIG, frame -> fail(), config -> channel);
+            client.connect();
+            await(() -> client.connectedSession() == 1);
+            var reader = client.readerThread();
+            var write = java.util.concurrent.CompletableFuture.runAsync(() ->
+                    assertThrows(IOException.class, () -> client.sendRawFrame(new byte[]{1})));
+            try {
+                assertTrue(entered.await(2, TimeUnit.SECONDS));
+                client.close();
+                write.get(2, TimeUnit.SECONDS);
+                reader.join(1000);
+                assertFalse(reader.isAlive());
+                assertEquals(Status.DISCONNECTED, client.status());
+            } finally {
+                released.countDown();
+                client.close();
+            }
+        }
+    }
+
     @Test
     public void discoversClassicOutputAndDeduplicatesAddresses() {
         var devices = BluezDiscovery.parse(List.of(

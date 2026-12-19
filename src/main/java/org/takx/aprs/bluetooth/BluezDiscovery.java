@@ -78,10 +78,18 @@ public final class BluezDiscovery {
             }
             return lines;
         } finally {
-            if (process != null && process.isAlive()) {
-                process.destroyForcibly();
+            try {
+                if (process != null) {
+                    if (process.isAlive()) process.destroyForcibly();
+                    try (var stdin = process.getOutputStream()) {
+                        if (!process.waitFor(500, TimeUnit.MILLISECONDS))
+                            System.getLogger(BluezDiscovery.class.getName()).log(System.Logger.Level.WARNING,
+                                    "Bluetooth discovery helper did not terminate");
+                    }
+                }
+            } finally {
+                Files.deleteIfExists(capture);
             }
-            Files.deleteIfExists(capture);
         }
     }
 }

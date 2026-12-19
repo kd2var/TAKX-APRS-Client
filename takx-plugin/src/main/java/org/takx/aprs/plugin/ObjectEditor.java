@@ -1,7 +1,6 @@
 package org.takx.aprs.plugin;
 
 import java.awt.Component;
-import java.awt.EventQueue;
 import java.awt.GridLayout;
 import java.util.Locale;
 import javax.swing.JLabel;
@@ -200,7 +199,7 @@ final class ObjectEditor {
         if (JOptionPane.showConfirmDialog(parent, "Submit APRS " + verb + " using the configured publication transports?\n\n" + review(packet)
                 + "\nDestination: " + packet.route().destination() + "\nPath: " + packet.route().path(),
                 "Confirm APRS Publication", JOptionPane.YES_NO_OPTION) == JOptionPane.YES_OPTION) {
-            session.submitObject(packet, action).thenAccept(status -> EventQueue.invokeLater(() -> {
+            session.submitObject(packet, action).thenAccept(status -> session.later(() -> {
                 if (parent.isShowing()) {
                     JOptionPane.showMessageDialog(parent, status);
                 }

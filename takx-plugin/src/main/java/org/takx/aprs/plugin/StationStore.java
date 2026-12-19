@@ -63,7 +63,10 @@ final class StationStore {
     }
 
     void save(StationRepository repository) throws IOException {
-        List<Station> stations = repository.snapshots(true);
+        save(repository.snapshots(true));
+    }
+
+    void save(List<Station> stations) throws IOException {
         if (stations.size() > MAX_STATIONS) {
             throw new IOException("Station snapshot exceeds capacity");
         }

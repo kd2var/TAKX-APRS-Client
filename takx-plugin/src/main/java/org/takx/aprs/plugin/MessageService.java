@@ -88,8 +88,8 @@ final class MessageService {
 
     private final Path file;
     private final Clock clock;
-    private List<Address> conversations = List.of();
-    private List<Entry> history = List.of();
+    private volatile List<Address> conversations = List.of();
+    private volatile List<Entry> history = List.of();
     private Map<String, Instant> deleted = Map.of();
     private Retry retry = new Retry(3, 60);
     private int sequence;
@@ -184,7 +184,7 @@ final class MessageService {
         save(history, sequence, next);
     }
 
-    synchronized List<Address> conversations() { return conversations; }
+    List<Address> conversations() { return conversations; }
 
     synchronized void openConversation(Address peer) throws IOException {
         if (!conversations.contains(peer)) {
@@ -194,7 +194,7 @@ final class MessageService {
         }
     }
 
-    synchronized List<Entry> history() { return history; }
+    List<Entry> history() { return history; }
 
     synchronized void queue(Content route, Address to, String text) throws IOException {
         if (route.source().equals(to)) {
@@ -419,13 +419,15 @@ final class MessageService {
 
     private synchronized Submission prepare(Content route, boolean connected) throws IOException {
         Instant now = clock.instant();
+        ArrayList<Entry> expired = null;
         for (int i = 0; i < history.size(); i++) {
             Entry entry = history.get(i);
             if (!pending(entry) || now.isBefore(entry.next())) {
                 continue;
             }
             if (entry.time().isBefore(now.minus(EXPIRY)) || entry.outgoing() && entry.attempts() > retry.limit()) {
-                replace(i, entry.with(entry.outgoing() ? Status.EXPIRED : Status.RECEIVED, entry.attempts(), now));
+                if (expired == null) expired = new ArrayList<>(history);
+                expired.set(i, entry.with(entry.outgoing() ? Status.EXPIRED : Status.RECEIVED, entry.attempts(), now));
                 continue;
             }
             Address sender = entry.outgoing() ? entry.sender() : entry.recipient();
@@ -437,9 +439,14 @@ final class MessageService {
                     : AprsMessage.encodeAck(route, entry.sender(), entry.number());
             var next = entry.outgoing() ? now.plusSeconds(retry.seconds()) : now.plus(ACK_SPACING);
             var attempted = entry.with(entry.status(), entry.attempts() + 1, next);
-            replace(i, attempted);
+            if (expired == null) replace(i, attempted);
+            else {
+                expired.set(i, attempted);
+                save(expired, sequence, retry);
+            }
             return new Submission(attempted, wire);
         }
+        if (expired != null) save(expired, sequence, retry);
         return null;
     }
 

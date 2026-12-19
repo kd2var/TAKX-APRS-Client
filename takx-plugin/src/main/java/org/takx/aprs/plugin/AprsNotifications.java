@@ -90,13 +90,13 @@ final class AprsNotifications implements AutoCloseable {
     private volatile boolean closed;
 
     AprsNotifications(Path file) {
-        this(file, AprsNotifications::playTone, new LinuxDesktopNotifications());
+        this(file, null, new LinuxDesktopNotifications());
     }
 
     AprsNotifications(Path file, Runnable sound, LinuxDesktopNotifications desktop) {
         this.desktop = desktop;
         this.file = file;
-        this.sound = sound;
+        this.sound = sound == null ? this::playTone : sound;
     }
 
     private static Map<Category, Options> defaults() {
@@ -226,7 +226,9 @@ final class AprsNotifications implements AutoCloseable {
         return panel;
     }
 
-    private static void playTone() {
+    private volatile javax.sound.sampled.SourceDataLine playing;
+
+    private void playTone() {
         var format = new AudioFormat(16_000, 16, 1, true, false);
         var pcm = new byte[3_840];
         int samples = pcm.length / 2;
@@ -238,11 +240,15 @@ final class AprsNotifications implements AutoCloseable {
         }
         try (var line = AudioSystem.getSourceDataLine(format)) {
             line.open(format);
+            playing = line;
+            if (closed) return;
             line.start();
             line.write(pcm, 0, pcm.length);
             line.drain();
         } catch (javax.sound.sampled.LineUnavailableException | RuntimeException unavailable) {
             // A missing mixer or busy audio device leaves unread indicators functional.
+        } finally {
+            playing = null;
         }
     }
 
@@ -252,5 +258,18 @@ final class AprsNotifications implements AutoCloseable {
         audio.shutdownNow();
         desktopActions.clear();
         desktop.close();
+        var line = playing;
+        if (line != null) {
+            try {
+                line.close();
+            } catch (RuntimeException failure) {
+                System.getLogger(getClass().getName()).log(System.Logger.Level.WARNING,
+                        "Could not stop APRS audio", failure);
+            }
+        }
+    }
+
+    boolean awaitStop(long deadline) throws InterruptedException {
+        return PluginSession.await("audio", audio, deadline) & desktop.awaitStop(deadline);
     }
 }

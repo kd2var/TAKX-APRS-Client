@@ -228,10 +228,11 @@ final class AprsMessagesPanel extends JPanel {
         linkButton.addActionListener(event -> {
             if (!java.awt.Desktop.isDesktopSupported()) return;
             java.util.concurrent.CompletableFuture.runAsync(() -> {
+                if (!session.active()) return;
                 try {
                     java.awt.Desktop.getDesktop().browse(java.net.URI.create(current.documentation()));
                 } catch (IOException | RuntimeException failure) {
-                    java.awt.EventQueue.invokeLater(() -> status.setText(failure.getMessage()));
+                    session.later(() -> status.setText(failure.getMessage()));
                 }
             });
         });
@@ -291,7 +292,7 @@ final class AprsMessagesPanel extends JPanel {
         peer = address;
         status.setText(" ");
         updateConversations(session.messages().history());
-        java.awt.EventQueue.invokeLater(message::requestFocusInWindow);
+        session.later(message::requestFocusInWindow);
     }
 
     boolean openReceived(AprsNotifications.Alert alert) {
@@ -317,10 +318,10 @@ final class AprsMessagesPanel extends JPanel {
 
     void refresh() {
         groupPanel.refresh();
-        long groupsUnread = session.broadcasts().history().stream().filter(BroadcastStore.GroupMessage::unread).count();
+        long groupsUnread = session.unreadGroups();
         groupMessages.setText(AprsNotifications.label("Group Messages", groupsUnread));
         var entries = session.messages().history();
-        long personalUnread = entries.stream().filter(MessageService.Entry::unread).count();
+        long personalUnread = session.unreadPersonal();
         unreadSummary.setText("Unread messages · Personal " + personalUnread + " · Groups " + groupsUnread);
         if (displayed != entries || !displayedPeers.equals(session.messages().conversations())) {
             updateConversations(entries);
@@ -546,11 +547,11 @@ final class AprsMessagesPanel extends JPanel {
                 session.queueMessage(destination, body);
                 return "Queued for " + session.transportName();
             });
-            BroadcastUi.report(operation, status, () -> {
+            BroadcastUi.report(session, operation, status, () -> {
                 if (message.getText().equals(body)) message.setText("");
                 refresh();
             });
-            operation.whenComplete((result, failure) -> java.awt.EventQueue.invokeLater(() -> {
+            operation.whenComplete((result, failure) -> session.later(() -> {
                 sendingService = false;
                 updateHistory();
             }));

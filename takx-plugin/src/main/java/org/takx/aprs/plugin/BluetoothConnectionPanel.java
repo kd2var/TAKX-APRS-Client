@@ -26,6 +26,14 @@ final class BluetoothConnectionPanel extends JPanel {
     private final JButton scan = new JButton("Discover Devices");
     private final JLabel status = new JLabel("Pair the TNC in Linux Bluetooth settings first.");
 
+    private SwingWorker<List<BluezDiscovery.Device>, Void> discovery;
+    private boolean disposed;
+
+    void dispose() {
+        disposed = true;
+        if (discovery != null) discovery.cancel(true);
+    }
+
     BluetoothConnectionPanel(BluetoothSettings settings) {
         super(new GridLayout(0, 2, 6, 6));
         address = new JTextField(settings.address());
@@ -76,12 +84,13 @@ final class BluetoothConnectionPanel extends JPanel {
     private void discover() {
         scan.setEnabled(false);
         status.setText("Scanning for Classic Bluetooth devices…");
-        new SwingWorker<List<BluezDiscovery.Device>, Void>() {
+        discovery = new SwingWorker<>() {
             @Override protected List<BluezDiscovery.Device> doInBackground() throws Exception {
                 return BluezDiscovery.scan();
             }
 
             @Override protected void done() {
+                if (disposed || isCancelled()) return;
                 try {
                     var found = get();
                     String previous = address.getText();
@@ -99,6 +108,7 @@ final class BluetoothConnectionPanel extends JPanel {
                     scan.setEnabled(true);
                 }
             }
-        }.execute();
+        };
+        discovery.execute();
     }
 }

@@ -60,7 +60,10 @@ final class PluginSession implements AutoCloseable {
     private final PublishedObjects publishedObjects;
     private final MessageService messages;
     private final BroadcastStore broadcasts;
+    private final java.util.concurrent.atomic.AtomicBoolean resetBulletins = new java.util.concurrent.atomic.AtomicBoolean();
     private final BulletinSchedule bulletinSchedule = new BulletinSchedule();
+    static final int MANAGEMENT_LIMIT = 64;
+    private final java.util.concurrent.Semaphore management = new java.util.concurrent.Semaphore(MANAGEMENT_LIMIT);
     private final java.util.concurrent.Semaphore broadcastReceives = new java.util.concurrent.Semaphore(256);
     private final ScheduledExecutorService broadcastWorker = Executors.newSingleThreadScheduledExecutor(task -> {
         var thread = new Thread(task, "aprs-broadcasts");
@@ -93,9 +96,12 @@ final class PluginSession implements AutoCloseable {
     private RfTransport client;
     private long connectionGeneration;
     private boolean running;
-    private boolean closed;
-    private boolean dirty;
-    private String warning = "";
+    private boolean deferredRf;
+    private static final String WAITING_READERS = "Waiting for previous APRS readers to stop";
+
+    private long savedRevision;
+    private final Object saveLock = new Object();
+    private volatile String warning = "";
 
     private final ScheduledExecutorService persistence = Executors.newSingleThreadScheduledExecutor(task -> {
         Thread thread = new Thread(task, "aprs-snapshot");
@@ -138,7 +144,7 @@ final class PluginSession implements AutoCloseable {
     }
 
     synchronized void start() {
-        if (closed) {
+        if (!active()) {
             throw new IllegalStateException("Create a new APRS session after stopping");
         }
         if (running) {
@@ -159,7 +165,7 @@ final class PluginSession implements AutoCloseable {
         }
         try {
             store.restore(stations);
-            dirty = java.nio.file.Files.exists(stationFile);
+            if (java.nio.file.Files.exists(stationFile)) savedRevision = -1;
         } catch (IOException failure) {
             warn("Station cache could not be restored", failure);
         }
@@ -280,14 +286,14 @@ final class PluginSession implements AutoCloseable {
         settings = nextAgwpe;
         receiveDiagnostics = diagnostics;
         warning = "";
-        if (running && (changed || client != null && client.status() == RfTransport.Status.DISCONNECTED)) {
+        if (active() && running && (changed || client != null && client.status() == RfTransport.Status.DISCONNECTED)) {
             restartConnection();
         }
     }
 
     synchronized void connectRf() {
         manualRf = true;
-        if (running && (client == null || client.status() == RfTransport.Status.DISCONNECTED)) {
+        if (active() && running && (client == null || client.status() == RfTransport.Status.DISCONNECTED)) {
             restartConnection();
         }
     }
@@ -331,10 +337,14 @@ final class PluginSession implements AutoCloseable {
         closeInternet();
     }
 
+    private final FilterUpdates filters = new FilterUpdates(internetWriter);
+
     private void closeInternet() {
+        filters.clear();
         var previous = internet;
         internet = null;
         if (previous != null) {
+            retire(previous.readerThread());
             previous.close();
         }
     }
@@ -358,11 +368,13 @@ final class PluginSession implements AutoCloseable {
 
     synchronized void internetTick(Coordinates position) {
         ownPosition = position;
-        if (!running || !internetSettings.enabled() || !internetRequested) return;
+        if (active() && running && deferredRf && readerAvailable()) restartConnection();
+        if (!active() || !running || !internetSettings.enabled() || !internetRequested) return;
         var filter = internetFilter();
         var route = messageRoute();
         if (filter == null || route == null) return;
         if (internet == null) {
+            if (!readerAvailable()) return;
             var config = internetSettings.config(route.source());
             var clientRef = new java.util.concurrent.atomic.AtomicReference<AprsIsClient>();
             var next = new AprsIsClient(config, filter, line -> receiveInternet(clientRef.get(), line));
@@ -373,7 +385,8 @@ final class PluginSession implements AutoCloseable {
         } else if (System.currentTimeMillis() >= nextFilterCheck) {
             nextFilterCheck = System.currentTimeMillis() + 30000;
             var active = internet;
-            internetWriter.execute(() -> {
+            filters.offer(() -> {
+                if (!active() || internet != active) return;
                 try {
                     active.updateFilter(filter);
                 } catch (IOException ignored) {
@@ -384,7 +397,7 @@ final class PluginSession implements AutoCloseable {
     }
 
     private synchronized void receiveInternet(AprsIsClient source, String line) {
-        if (running && internetSettings.enabled() && internet == source) {
+        if (active() && running && internetSettings.enabled() && internet == source) {
             var packet = AprsReceiver.decodeTnc2(clock.instant(), line);
             var envelope = new RfFrame(AprsIsClient.PROTOCOL, -1, new byte[0], packet.rawAx25());
             acceptPacket(packet, envelope, true);
@@ -400,14 +413,19 @@ final class PluginSession implements AutoCloseable {
         stationSettings = next;
         stations.setRetention(next.staleAfter(), next.expireAfter());
         entities.setRetention(next.expireAfter());
-        dirty |= stations.expire() > 0;
+        stations.expire();
     }
 
     synchronized void configureBeacon(BeaconSettings next) throws IOException {
         next.save(beaconSettingsFile);
         if (!beaconSettings.callsign().equals(next.callsign()) || beaconSettings.ssid() != next.ssid()) {
             objectSchedule.reset();
-            if (running) broadcastWorker.execute(bulletinSchedule::stopAll);
+            if (active() && running && resetBulletins.compareAndSet(false, true)) {
+                broadcastWorker.execute(() -> {
+                    resetBulletins.set(false);
+                    bulletinSchedule.stopAll();
+                });
+            }
             closeInternet();
         }
         beaconSettings = next;
@@ -419,13 +437,37 @@ final class PluginSession implements AutoCloseable {
 
     Path uiFile(String name) { return directory.resolve(name + ".properties"); }
 
-    int unreadMessages() {
-        return (int) (messages.history().stream().filter(MessageService.Entry::unread).count()
-                + broadcasts().history().stream().filter(BroadcastStore.GroupMessage::unread).count());
+    private List<MessageService.Entry> countedMessages;
+    private BroadcastStore.Snapshot countedBroadcasts;
+    private int personalUnread;
+    private int groupsUnread;
+    private int bulletinsUnread;
+
+    // EDT only. Each store replaces its immutable history on a successful change.
+    int unreadPersonal() {
+        var current = messages.history();
+        if (current != countedMessages) {
+            personalUnread = (int) current.stream().filter(MessageService.Entry::unread).count();
+            countedMessages = current;
+        }
+        return personalUnread;
     }
 
+    int unreadGroups() {
+        var current = broadcasts();
+        if (current != countedBroadcasts) {
+            groupsUnread = (int) current.history().stream().filter(BroadcastStore.GroupMessage::unread).count();
+            bulletinsUnread = (int) current.received().stream().filter(BroadcastStore.Received::unread).count();
+            countedBroadcasts = current;
+        }
+        return groupsUnread;
+    }
+
+    int unreadMessages() { return unreadPersonal() + unreadGroups(); }
+
     int unreadBulletins() {
-        return (int) broadcasts().received().stream().filter(BroadcastStore.Received::unread).count();
+        unreadGroups();
+        return bulletinsUnread;
     }
 
     void readPersonal(java.util.List<MessageService.Entry> viewed) {
@@ -444,7 +486,7 @@ final class PluginSession implements AutoCloseable {
 
     private void markRead(java.util.concurrent.atomic.AtomicBoolean pending, ScheduledExecutorService worker,
                           ReadAction action, boolean hasUnread) {
-        if (!hasUnread || !pending.compareAndSet(false, true)) return;
+        if (!active() || !hasUnread || !pending.compareAndSet(false, true)) return;
         try {
             worker.execute(() -> {
                 try {
@@ -461,28 +503,35 @@ final class PluginSession implements AutoCloseable {
     }
 
     synchronized void queueMessage(Address recipient, String body) throws IOException {
-        if (!running) {
+        if (!active() || !running) {
             throw new IOException("APRS Client is stopped");
         }
         messages.queue(beaconSettings.content(), recipient, body);
     }
 
     synchronized void retryMessage(MessageService.Entry entry) throws IOException {
-        if (!running) {
+        if (!active() || !running) {
             throw new IOException("APRS Client is stopped");
         }
         messages.retry(beaconSettings.content(), entry);
     }
 
-    private PositionBeacon.Content messageRoute() {
-        return beaconSettings.callsign().isEmpty() ? null : beaconSettings.content();
+    private BeaconSettings routeSettings;
+    private PositionBeacon.Content cachedRoute;
+
+    private synchronized PositionBeacon.Content messageRoute() {
+        if (routeSettings != beaconSettings) {
+            cachedRoute = beaconSettings.callsign().isEmpty() ? null : beaconSettings.content();
+            routeSettings = beaconSettings;
+        }
+        return cachedRoute;
     }
 
     private void messageTick() {
         PositionBeacon.Content route;
         RfTransport connection;
         synchronized (this) {
-            if (!running) {
+            if (!active() || !running) {
                 return;
             }
             route = messageRoute();
@@ -495,12 +544,12 @@ final class PluginSession implements AutoCloseable {
                 }
 
                 @Override public boolean submit(byte[] frame, java.util.function.BooleanSupplier maySubmit) throws IOException {
-                    return connection.sendRawFrame(frame, maySubmit);
+                    return connection.sendRawFrame(frame, () -> active() && maySubmit.getAsBoolean());
                 }
             });
         } catch (IOException failure) {
             synchronized (this) {
-                if (running) {
+                if (active() && running) {
                     warn("APRS message operation failed", failure);
                 }
             }
@@ -516,17 +565,25 @@ final class PluginSession implements AutoCloseable {
     interface BroadcastAction { String run() throws IOException; }
 
     synchronized CompletableFuture<String> broadcastAction(BroadcastAction action) {
-        if (!running) return CompletableFuture.failedFuture(new IOException("APRS Client is stopped"));
-        return CompletableFuture.supplyAsync(() -> {
+        if (!active() || !running) return CompletableFuture.failedFuture(new IOException("APRS Client is stopped"));
+        if (!management.tryAcquire()) return CompletableFuture.failedFuture(
+                new IOException("APRS management queue full. Try again shortly."));
+        // Preserve FIFO boundaries across identity changes. A canceled future
+        // must still release its permit when its queued task leaves the worker.
+        resetBulletins.set(false);
+        var result = new CompletableFuture<String>();
+        broadcastWorker.execute(() -> {
             try {
-                synchronized (this) {
-                    if (!running) throw new IOException("APRS Client is stopped");
-                }
-                return action.run();
-            } catch (IOException failure) {
-                throw new java.io.UncheckedIOException(failure);
+                if (result.isCancelled()) return;
+                if (!active()) throw new IOException("APRS Client is stopped");
+                result.complete(action.run());
+            } catch (Throwable failure) {
+                result.completeExceptionally(failure);
+            } finally {
+                management.release();
             }
-        }, broadcastWorker);
+        });
+        return result;
     }
 
     CompletableFuture<String> bulletinSettings(int days, String names) {
@@ -610,11 +667,11 @@ final class PluginSession implements AutoCloseable {
     private synchronized BroadcastRf broadcastRf() {
         var route = messageRoute();
         long generation = client == null ? 0 : client.connectedSession();
-        return running && route != null && generation != 0 ? new BroadcastRf(client, generation, route) : null;
+        return active() && running && route != null && generation != 0 ? new BroadcastRf(client, generation, route) : null;
     }
 
     private synchronized boolean currentBroadcastRf(BroadcastRf rf) {
-        return running && client == rf.connection() && client.connectedSession() == rf.generation()
+        return active() && running && client == rf.connection() && client.connectedSession() == rf.generation()
                 && rf.route().equals(messageRoute());
     }
 
@@ -724,8 +781,12 @@ final class PluginSession implements AutoCloseable {
     }
 
     synchronized Instant nextObjectTransmission() {
-        return publishedObjects().stream().map(this::nextObjectTransmission).filter(java.util.Objects::nonNull)
-                .min(Instant::compareTo).orElse(null);
+        Instant next = null;
+        for (var publication : publishedObjects()) {
+            var due = objectSchedule.next(publication.packet().name());
+            if (due != null && (next == null || due.isBefore(next))) next = due;
+        }
+        return next;
     }
 
     synchronized Instant lastObjectTransmission() {
@@ -771,7 +832,7 @@ final class PluginSession implements AutoCloseable {
     }
 
     private synchronized void objectTick() {
-        if (!running) {
+        if (!active() || !running) {
             return;
         }
         long connectedSession = scheduledPublicationConnection();
@@ -816,7 +877,7 @@ final class PluginSession implements AutoCloseable {
         if (action == ObjectAction.KILL ? current == null : active == (action == ObjectAction.CREATE)) {
             throw new IllegalStateException("The object publication state changed. Reopen the editor.");
         }
-        if (!running || objectPending) {
+        if (!active() || !running || objectPending) {
             throw new IllegalStateException("Object submission is unavailable or already pending");
         }
         if (action == ObjectAction.KILL) {
@@ -873,7 +934,7 @@ final class PluginSession implements AutoCloseable {
         var route = messageRoute();
         var current = publishedObjects.find(packet.route().source(), packet.name());
         boolean active = current != null && current.active();
-        return running && route != null && route.source().equals(packet.route().source())
+        return active() && running && route != null && route.source().equals(packet.route().source())
                 && (action == ObjectAction.KILL ? current != null && !active
                         : action == ObjectAction.CREATE ? !active : active)
                 && (attempt == null || objectSchedule.revision() == attempt.revision()
@@ -894,7 +955,7 @@ final class PluginSession implements AutoCloseable {
                         : () -> connection.sendRawFrame(wire,
                                 () -> currentRf(connection) && mayPublish(packet, action, attempt)),
                 online == null ? null : () -> online.sendPublishedObject(packet, sentAt, live,
-                        () -> internet == online && mayPublish(packet, action, attempt)),
+                        () -> active() && internet == online && mayPublish(packet, action, attempt)),
                 internetRequested, internetWriter, online == null ? () -> {} : online::abortWrite);
         if (!result.submitted()) {
             return (live ? "" : "Object marked killed locally. ") + result.detail();
@@ -926,17 +987,17 @@ final class PluginSession implements AutoCloseable {
     }
 
     private synchronized boolean currentRf(RfTransport connection) {
-        return running && client == connection;
+        return active() && running && client == connection;
     }
 
     synchronized void beaconTick(Coordinates position) {
-        if (running && beaconSettings.automatic()) {
+        if (active() && running && beaconSettings.automatic()) {
             beacons.tick(position, link());
         }
     }
 
     synchronized void sendBeaconNow(Coordinates position) {
-        if (running) {
+        if (active() && running) {
             beacons.sendNow(position, link());
         }
     }
@@ -956,7 +1017,7 @@ final class PluginSession implements AutoCloseable {
             @Override public void submit(PositionBeacon frame) throws IOException {
                 var result = PublicationDispatch.send(connection == null || connection.status() != RfTransport.Status.CONNECTED ? null
                                 : () -> connection.sendRawFrame(frame.frame(), () -> currentRf(connection)),
-                        online == null ? null : () -> online.sendBeacon(frame, () -> internet == online),
+                        online == null ? null : () -> online.sendBeacon(frame, () -> active() && internet == online),
                         transmit, internetWriter, online == null ? () -> {} : online::abortWrite);
                 var submittedAt = clock.instant();
                 if (result.radio()) {
@@ -990,9 +1051,12 @@ final class PluginSession implements AutoCloseable {
         }
         long generation = ++connectionGeneration;
         if (client != null) {
+            retire(client.readerThread());
             client.close();
             client = null;
         }
+        deferredRf = active() && !readerAvailable();
+        if (!active() || deferredRf) return;
         java.util.function.Consumer<RfFrame> receiver = frame -> receiveRf(generation, frame);
         client = switch (rfSettings.mode()) {
             case AGWPE -> rfEnabled(settings.enabled()) ? new AgwpeTransport(settings.config(), receiver) : null;
@@ -1020,7 +1084,7 @@ final class PluginSession implements AutoCloseable {
     }
 
     private synchronized void receivePacket(long generation, PacketEvent packet, RfFrame frame) {
-        if (running && generation == connectionGeneration) {
+        if (active() && running && generation == connectionGeneration) {
             acceptPacket(packet, frame, false);
         }
     }
@@ -1038,20 +1102,48 @@ final class PluginSession implements AutoCloseable {
             }
         }
         monitor.receiveRf(packet, frame, receiveDiagnostics, decision, route == null ? null : route.source());
-        if (stations.accept(packet) != StationRepository.Update.IGNORED) {
-            dirty = true;
-        }
+        stations.accept(packet);
     }
 
     synchronized ConnectionSettings settings() { return settings; }
     PacketMonitor monitor() { return monitor; }
     synchronized List<Station> snapshots() {
-        dirty |= stations.expire() > 0;
         return stations.snapshots(true);
     }
 
+    private long entityRevision = -1;
+    private Instant entityTime;
+    private Instant staleDeadline;
+    private StationSettings entitySettings;
+    private ObjectSettings mapSettings;
+    private List<PublishedObjects.Publication> publicationSource;
+    private List<EntityStore.Entity> displayedEntities;
+    private List<EntityStore.Entity> mappedEntities;
+
     synchronized List<EntityStore.Entity> entities() {
-        return entities.forDisplay().stream().filter(entity -> !localObject(entity.packet()))
+        refreshEntities();
+        return displayedEntities;
+    }
+
+    private void refreshEntities() {
+        long revision = entities.revision();
+        var now = clock.instant();
+        var publications = publishedObjects.all();
+        if (revision == entityRevision && entitySettings == stationSettings && mapSettings == objectSettings
+                && publications == publicationSource && !now.isBefore(entityTime) && !now.isAfter(staleDeadline)) return;
+        entityRevision = revision;
+        entitySettings = stationSettings;
+        mapSettings = objectSettings;
+        publicationSource = publications;
+        entityTime = now;
+        staleDeadline = Instant.MAX;
+        var current = entities.forDisplay();
+        for (var entity : current) {
+            var deadline = entity.packet().receivedAt().plus(stationSettings.staleAfter());
+            if (!deadline.isBefore(now) && deadline.isBefore(staleDeadline)) staleDeadline = deadline;
+        }
+        mappedEntities = visibleMarkers();
+        displayedEntities = current.stream().filter(entity -> !localObject(entity.packet()))
                 .filter(entity -> stationSettings.showStaleList() || !staleEntity(entity)).toList();
     }
 
@@ -1070,6 +1162,11 @@ final class PluginSession implements AutoCloseable {
     }
 
     synchronized List<EntityStore.Entity> mapEntities() {
+        refreshEntities();
+        return mappedEntities;
+    }
+
+    private List<EntityStore.Entity> visibleMarkers() {
         return entities.active().stream()
                 .filter(entity -> !stationSettings.hideStaleMap() || !staleEntity(entity))
                 .filter(entity -> !localObject(entity.packet()) || !objectSettings.hideLocal()
@@ -1100,62 +1197,145 @@ final class PluginSession implements AutoCloseable {
         return warning.isEmpty() ? connection : connection + " · " + warning;
     }
 
-    private synchronized void persist() {
-        try {
-            entities.persist();
-        } catch (IOException failure) {
-            warn("APRS objects and items could not be saved", failure);
-        }
-        try {
-            publishedObjects.persist();
-        } catch (IOException failure) {
-            warn("Published APRS objects could not be saved", failure);
-        }
-        if (!dirty) {
-            return;
-        }
-        try {
-            store.save(stations);
-            dirty = false;
-        } catch (IOException failure) {
-            warn("Station cache could not be saved", failure);
+    // Only periodic maintenance and final shutdown write snapshots. Never acquire
+    // saveLock from a session-locked callback or hold the session across these writes.
+    void persist() {
+        synchronized (saveLock) {
+            EntityStore.PendingSave pending;
+            synchronized (this) {
+                pending = entities.pendingSave();
+                try {
+                    // Retry failed operator writes under their original ordering lock.
+                    publishedObjects.persist();
+                } catch (IOException failure) {
+                    warn("Published APRS objects could not be saved", failure);
+                }
+            }
+            if (pending != null) {
+                try {
+                    entities.write(pending);
+                    synchronized (this) { entities.saved(pending); }
+                } catch (IOException failure) {
+                    warn("APRS objects and items could not be saved", failure);
+                }
+            }
+            long revision;
+            List<Station> snapshot;
+            synchronized (stations) {
+                stations.expire();
+                if (savedRevision == stations.revision()) return;
+                snapshot = stations.snapshots(true);
+                revision = stations.revision();
+            }
+            try {
+                store.save(snapshot);
+                savedRevision = revision;
+            } catch (IOException failure) {
+                warn("Station cache could not be saved", failure);
+            }
         }
     }
 
-    @Override
-    public void close() {
+    private final java.util.concurrent.atomic.AtomicBoolean stopping = new java.util.concurrent.atomic.AtomicBoolean();
+    private final CompletableFuture<Void> stopped = new CompletableFuture<>();
+    private final java.util.ArrayList<Thread> retiring = new java.util.ArrayList<>();
+
+    boolean active() { return !stopping.get(); }
+
+    void later(Runnable task) {
+        if (active()) java.awt.EventQueue.invokeLater(() -> {
+            if (active()) task.run();
+        });
+    }
+
+    private void retire(Thread reader) {
+        retiring.removeIf(thread -> !thread.isAlive());
+        if (reader != null && reader.isAlive()) retiring.add(reader);
+    }
+
+    private boolean readerAvailable() {
+        retiring.removeIf(thread -> !thread.isAlive());
+        if (retiring.size() < 4) {
+            if (WAITING_READERS.equals(warning)) warning = "";
+            return true;
+        }
+        warning = WAITING_READERS;
+        return false;
+    }
+
+    CompletableFuture<Void> stopAsync() {
+        if (stopping.compareAndSet(false, true)) {
+            var closer = new Thread(() -> {
+                try {
+                    finishClose();
+                    stopped.complete(null);
+                } catch (Throwable failure) {
+                    LOG.log(System.Logger.Level.ERROR, "APRS shutdown incomplete", failure);
+                    stopped.completeExceptionally(failure);
+                }
+            }, "aprs-shutdown");
+            closer.setDaemon(true);
+            closer.start();
+        }
+        return stopped;
+    }
+
+    @Override public void close() {
+        var completion = stopAsync();
+        if (java.awt.EventQueue.isDispatchThread()) return;
+        try {
+            completion.get(5, TimeUnit.SECONDS);
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+        } catch (java.util.concurrent.ExecutionException | java.util.concurrent.TimeoutException failure) {
+            LOG.log(System.Logger.Level.WARNING, "APRS shutdown unfinished", failure);
+        }
+    }
+
+    private void finishClose() throws InterruptedException {
         synchronized (this) {
-            if (closed) {
-                return;
-            }
-            closed = true;
             running = false;
-            notifications.close();
             connectionGeneration++;
             beacons.close();
             closeInternet();
-            internetWriter.shutdownNow();
             if (client != null) {
+                retire(client.readerThread());
                 client.close();
                 client = null;
             }
-            beaconWorker.shutdownNow();
+            internetWriter.shutdownNow();
+            beaconWorker.shutdown();
             messageWorker.shutdown();
             broadcastWorker.execute(bulletinSchedule::stopAll);
             broadcastWorker.shutdown();
-            persistence.shutdownNow();
+            persistence.shutdown();
         }
-        // Socket close releases stalled writes. Let completed transmissions finish updating their history.
-        try {
-            if (!beaconWorker.awaitTermination(1, TimeUnit.SECONDS)
-                    || !messageWorker.awaitTermination(1, TimeUnit.SECONDS)
-                    || !broadcastWorker.awaitTermination(1, TimeUnit.SECONDS)) {
-                LOG.log(System.Logger.Level.WARNING, "APRS transmit workers did not stop promptly");
+        notifications.close();
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+        boolean complete = true;
+        for (Thread reader : retiring) {
+            reader.join(Math.max(1, TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime())));
+            if (reader.isAlive()) {
+                LOG.log(System.Logger.Level.WARNING, "Still running: " + reader.getName());
+                complete = false;
             }
-        } catch (InterruptedException interrupted) {
-            Thread.currentThread().interrupt();
         }
+        retiring.clear();
+        complete &= await("internet writer", internetWriter, deadline);
+        complete &= await("beacons", beaconWorker, deadline);
+        complete &= await("messages", messageWorker, deadline);
+        complete &= await("broadcasts", broadcastWorker, deadline);
+        complete &= await("persistence", persistence, deadline);
+        complete &= notifications.awaitStop(deadline);
         persist();
+        if (!complete) throw new IllegalStateException("APRS workers still running after shutdown deadline");
+    }
+
+    static boolean await(String name, java.util.concurrent.ExecutorService worker, long deadline)
+            throws InterruptedException {
+        if (worker.awaitTermination(Math.max(0, deadline - System.nanoTime()), TimeUnit.NANOSECONDS)) return true;
+        LOG.log(System.Logger.Level.WARNING, "APRS worker still running: " + name);
+        return false;
     }
 
     private void warn(String message, IOException failure) {

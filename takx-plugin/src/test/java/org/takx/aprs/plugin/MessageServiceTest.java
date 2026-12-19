@@ -26,6 +26,24 @@ public class MessageServiceTest {
 
 
     @Test
+    public void expiresMultipleMessagesBeforeDurablyReservingNext() throws Exception {
+        var file = folder.getRoot().toPath().resolve("messages.bin");
+        var service = new MessageService(file, clock);
+        var peer = AprsMessage.stationAddress("N0CALL-9");
+        service.queue(route, peer, "old1");
+        service.queue(route, peer, "old2");
+        clock.now = START.plusSeconds(3601);
+        service.queue(route, peer, "new");
+        service.tick(route, link);
+        assertEquals(List.of(":N0CALL-9 :new{3"), link.frames);
+        var restored = new MessageService(file, clock);
+        restored.restore();
+        assertEquals(service.history(), restored.history());
+        assertEquals(MessageService.Status.EXPIRED, restored.history().get(0).status());
+        assertEquals(MessageService.Status.EXPIRED, restored.history().get(1).status());
+    }
+
+    @Test
     public void queuesUnheardDestinationRetriesAndRestoresRejectionAndPolicy() throws Exception {
         Path file = folder.getRoot().toPath().resolve("messages.bin");
         var service = new MessageService(file, clock);

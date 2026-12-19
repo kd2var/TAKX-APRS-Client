@@ -16,6 +16,9 @@ public interface RfTransport extends AutoCloseable {
 
     void connect();
 
+    /** Snapshot for bounded termination checks outside transport and session locks. */
+    default Thread readerThread() { return null; }
+
     boolean sendRawFrame(byte[] ax25, BooleanSupplier maySubmit) throws IOException;
 
     default void sendRawFrame(byte[] ax25) throws IOException {

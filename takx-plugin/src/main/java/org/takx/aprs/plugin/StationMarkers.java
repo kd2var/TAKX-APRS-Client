@@ -38,7 +38,13 @@ final class StationMarkers {
     private record Presentation(String name, String description, Position position, Instant positionAt,
                                 Runnable openInfo, Runnable openMessage) {}
     private record Marker(IMapObject object, Presentation presentation, MenuItem info, MenuItem message) {}
-    private record MenuItem(IDeviceMenuSpaceManager menus, JMenuItem item) {}
+    private record MenuItem(IDeviceMenuSpaceManager menus, JMenuItem item, int failures) {}
+
+    void clearActions() {
+        stationInfo = null;
+        stationMessage = null;
+        entityInfo = null;
+    }
 
     void setStationInfoAction(Consumer<Address> action) {
         stationInfo = action;
@@ -78,11 +84,12 @@ final class StationMarkers {
             if (station.position() == null) {
                 continue;
             }
-            String uid = "takx.aprs.station." + station.address();
+            Address address = station.address();
+            String uid = "takx.aprs.station." + address;
             updateRetained(retained, uid, new Presentation(station.address().toString(), description(station),
                     station.position(), station.lastPositionAt(),
-                    stationInfo == null ? null : () -> stationInfo.accept(station.address()),
-                    stationMessage == null ? null : () -> stationMessage.accept(station.address())));
+                    stationInfo == null ? null : () -> stationInfo.accept(address),
+                    stationMessage == null ? null : () -> stationMessage.accept(address)));
         }
         for (var entity : entities) {
             var key = entity.key();
@@ -106,17 +113,17 @@ final class StationMarkers {
         try {
             update(uid, presentation);
         } catch (RuntimeException failure) {
-            LOG.log(System.Logger.Level.WARNING, "Cannot update APRS map marker " + uid, failure);
+            cleanupWarning("Cannot update APRS map marker " + uid, failure);
         }
     }
 
     private void update(String uid, Presentation presentation) {
         Marker marker = markers.get(uid);
-        if (marker == null || manager.getMapObject(marker.object().getKey()) != marker.object()) {
+        if (marker == null || marker.presentation() == null
+                || manager.getMapObject(marker.object().getKey()) != marker.object()) {
             if (marker != null) {
-                removeInfo(marker.info());
-                removeInfo(marker.message());
-                markers.remove(uid);
+                remove(uid);
+                if (markers.containsKey(uid)) return;
             }
             var definition = definitions.getOrCreateCotDefinition(COT_TYPE);
             var spec = builders.create(definition.getFamily(), definition.getType(), uid)
@@ -138,6 +145,11 @@ final class StationMarkers {
 
         Presentation previous = marker.presentation();
         var object = marker.object();
+        if (previous.name().equals(presentation.name()) && previous.description().equals(presentation.description())
+                && Objects.equals(previous.position(), presentation.position())
+                && Objects.equals(previous.positionAt(), presentation.positionAt())
+                && (presentation.openInfo() == null || marker.info() != null)
+                && (presentation.openMessage() == null || marker.message() != null)) return;
         if (!Objects.equals(previous.position(), presentation.position())
                 || uid.startsWith("takx.aprs.station.") && !Objects.equals(previous.positionAt(), presentation.positionAt())) {
             object.setLocation(location(presentation.position()), presentation.positionAt().toEpochMilli(), true);
@@ -160,19 +172,31 @@ final class StationMarkers {
         markers.put(uid, new Marker(object, presentation, info, message));
     }
 
+    private long lastWarning;
+
+    private void cleanupWarning(String operation, RuntimeException failure) {
+        long now = System.nanoTime();
+        if (lastWarning == 0 || now - lastWarning >= java.util.concurrent.TimeUnit.MINUTES.toNanos(1)) {
+            lastWarning = now;
+            LOG.log(System.Logger.Level.WARNING, operation, failure);
+        }
+    }
+
     private void remove(String uid) {
         Marker marker = markers.get(uid);
-        IMapObject object = marker.object();
+        var info = detach(marker.info());
+        var message = detach(marker.message());
+        boolean deleted = false;
         try {
-            removeInfo(marker.info());
-            removeInfo(marker.message());
-            if (manager.getMapObject(object.getKey()) == object) {
-                manager.deleteMapObject(object);
-            }
-            markers.remove(uid);
+            var object = marker.object();
+            if (manager.getMapObject(object.getKey()) == object) manager.deleteMapObject(object);
+            deleted = true;
         } catch (RuntimeException failure) {
-            LOG.log(System.Logger.Level.WARNING, "Cannot remove APRS map marker " + uid, failure);
+            cleanupWarning("Cannot remove APRS map marker " + uid, failure);
         }
+        if (deleted && info == null && message == null) markers.remove(uid);
+        // A partially removed marker cannot be reused with detached listeners.
+        else markers.put(uid, new Marker(marker.object(), null, info, message));
     }
 
     private MenuItem addAction(IMapObject object, String label, Runnable action) {
@@ -186,13 +210,25 @@ final class StationMarkers {
         }
         var item = new JMenuItem(label);
         item.addActionListener(event -> action.run());
-        menus.addDevicePopupMenuComponent(item);
-        return new MenuItem(menus, item);
+        try {
+            menus.addDevicePopupMenuComponent(item);
+        } catch (RuntimeException failure) {
+            for (var listener : item.getActionListeners()) item.removeActionListener(listener);
+            throw failure;
+        }
+        return new MenuItem(menus, item, 0);
     }
 
-    private static void removeInfo(MenuItem info) {
-        if (info != null) {
-            info.menus().removeDevicePopupMenuComponent(info.item());
+    private MenuItem detach(MenuItem menu) {
+        if (menu == null) return null;
+        for (var listener : menu.item().getActionListeners()) menu.item().removeActionListener(listener);
+        try {
+            menu.menus().removeDevicePopupMenuComponent(menu.item());
+            return null;
+        } catch (RuntimeException failure) {
+            cleanupWarning("Cannot detach APRS menu", failure);
+            // Never keep a dead host menu forever after its callback was detached.
+            return menu.failures() < 2 ? new MenuItem(menu.menus(), menu.item(), menu.failures() + 1) : null;
         }
     }
 

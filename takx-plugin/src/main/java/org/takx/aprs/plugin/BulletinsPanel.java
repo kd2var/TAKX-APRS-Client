@@ -52,12 +52,12 @@ final class BulletinsPanel extends JPanel {
         BroadcastUi.button(readControls, "Delete Selected", () -> {
             var keys = Arrays.stream(incoming.getSelectedRows()).map(incoming::convertRowIndexToModel)
                     .mapToObj(row -> received.rows.get(row).key()).collect(Collectors.toUnmodifiableSet());
-            if (!keys.isEmpty()) BroadcastUi.report(session.deleteBulletins(keys), receivedStatus, this::refresh);
+            if (!keys.isEmpty()) BroadcastUi.report(session, session.deleteBulletins(keys), receivedStatus, this::refresh);
         });
         BroadcastUi.button(readControls, "Clear Received", () -> {
             if (JOptionPane.showConfirmDialog(this, "Delete all received bulletins from this client?",
                     "Clear Received Bulletins", JOptionPane.YES_NO_OPTION) == JOptionPane.YES_OPTION) {
-                BroadcastUi.report(session.deleteBulletins(null), receivedStatus, this::refresh);
+                BroadcastUi.report(session, session.deleteBulletins(null), receivedStatus, this::refresh);
             }
         });
         board.add(readControls, BorderLayout.NORTH);
@@ -192,7 +192,7 @@ final class BulletinsPanel extends JPanel {
         if (JOptionPane.showConfirmDialog(this, fields, "Bulletin Settings",
                 JOptionPane.OK_CANCEL_OPTION) == JOptionPane.OK_OPTION) {
             try {
-                BroadcastUi.report(session.bulletinSettings(Integer.parseInt(days.getText().strip()), groups.getText()),
+                BroadcastUi.report(session, session.bulletinSettings(Integer.parseInt(days.getText().strip()), groups.getText()),
                         receivedStatus, this::refresh);
             } catch (NumberFormatException failure) {
                 receivedStatus.setText("Enter a whole number of days");
@@ -211,7 +211,7 @@ final class BulletinsPanel extends JPanel {
         if (action == PluginSession.BulletinAction.START
                 && JOptionPane.showConfirmDialog(this, "Enable periodic RF transmission for this session?",
                 "Start Periodic Bulletin", JOptionPane.YES_NO_OPTION) != JOptionPane.YES_OPTION) return;
-        BroadcastUi.report(session.manageBulletin(key, action), outgoingStatus, this::refresh);
+        BroadcastUi.report(session, session.manageBulletin(key, action), outgoingStatus, this::refresh);
     }
 
     private void edit(String key) {
@@ -255,7 +255,7 @@ final class BulletinsPanel extends JPanel {
                 var bulletin = new Bulletin(selected, upper(id), selected == Kind.GROUP ? upper(group) : "", body.getText());
                 int interval = Integer.parseInt(minutes.getText().strip());
                 new BroadcastStore.Outgoing(bulletin, interval, null, "");
-                BroadcastUi.report(session.saveBulletin(key, bulletin, interval, choice == 1), outgoingStatus, this::refresh);
+                BroadcastUi.report(session, session.saveBulletin(key, bulletin, interval, choice == 1), outgoingStatus, this::refresh);
                 return;
             } catch (NumberFormatException invalid) {
                 error.setText("Enter a whole number of minutes");

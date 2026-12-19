@@ -44,10 +44,24 @@ final class PublishedObjects {
         return record != null && record.active();
     }
 
-    List<Publication> all() { return List.copyOf(records.values()); }
+    private List<Publication> snapshot;
+    private Address cachedSource;
+    private List<Publication> bySource;
+
+    List<Publication> all() {
+        if (snapshot == null) {
+            snapshot = List.copyOf(records.values());
+            bySource = null;
+        }
+        return snapshot;
+    }
 
     List<Publication> forSource(Address source) {
-        return records.values().stream().filter(record -> record.packet().route().source().equals(source)).toList();
+        if (snapshot == null || bySource == null || !source.equals(cachedSource)) {
+            bySource = all().stream().filter(record -> record.packet().route().source().equals(source)).toList();
+            cachedSource = source;
+        }
+        return bySource;
     }
 
     void restore() throws IOException {
@@ -93,6 +107,7 @@ final class PublishedObjects {
             writable = false;
             throw new IOException("Invalid locally published APRS object", failure);
         }
+        snapshot = null;
         records = restored;
     }
 
@@ -140,6 +155,7 @@ final class PublishedObjects {
             throw new IllegalStateException("The local publication is unavailable");
         }
         records.remove(id);
+        snapshot = null;
         dirty = true;
         try {
             persist();
@@ -171,6 +187,7 @@ final class PublishedObjects {
     private void replace(Publication next) throws IOException {
         var packet = next.packet();
         records.put(key(packet.route().source(), packet.name()), next);
+        snapshot = null;
         dirty = true;
         persist();
     }

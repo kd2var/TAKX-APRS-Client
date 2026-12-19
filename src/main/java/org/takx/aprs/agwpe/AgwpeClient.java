@@ -41,6 +41,7 @@ public final class AgwpeClient implements AutoCloseable {
     private volatile String lastError = "";
     private volatile Status status = Status.DISCONNECTED;
     private Thread worker;
+    public synchronized Thread readerThread() { return worker; }
     private Socket activeSocket;
     private long connectedSessions;
 
